@@ -35,8 +35,16 @@
 #include <GLES2/gl2.h>
 #include <gbm.h>
 
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+
+namespace {
+volatile sig_atomic_t g_run = 1;
+void onSigint(int) {
+  g_run = 0;
+}
+}  // namespace
 
 #define CHECK(cond, msg)                                              \
   do {                                                                \
@@ -47,8 +55,12 @@
   } while (0)
 
 int main(int argc, char** argv) {
+  // frames <= 0 runs until Ctrl-C (useful for VT-switch testing); the color
+  // then oscillates green<->red continuously instead of a single sweep.
   const int frames =
       (argc > 1) ? static_cast<int>(strtol(argv[1], nullptr, 10)) : 120;
+  const bool forever = frames <= 0;
+  signal(SIGINT, onSigint);
 
   // --- Phase 1: backend init ------------------------------------------------
   WstGLCtx* ctx = WstGLInit();
@@ -120,16 +132,24 @@ int main(int argc, char** argv) {
   EGLContext gl = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctxAttr);
   CHECK(gl != EGL_NO_CONTEXT, "eglCreateContext");
   CHECK(eglMakeCurrent(dpy, surf, surf, gl), "eglMakeCurrent");
-  printf(
-      "OK: EGL context current; presenting %d frames (modeset on first swap)\n",
-      frames);
+  printf("OK: EGL context current; presenting %s (modeset on first swap)\n",
+         forever ? "until Ctrl-C" : "a fixed number of frames");
 
   // --- Phase 4: clear + swap (drives modeset, then page flips) -------------
-  for (int i = 0; i < frames; ++i) {
-    const float t = (frames > 1)
-                        ? static_cast<float>(i) / static_cast<float>(frames - 1)
-                        : 1.0f;
-    glClearColor(t, 1.0f - t, 0.25f, 1.0f);  // green -> red sweep
+  int i = 0;
+  for (; (forever || i < frames) && g_run; ++i) {
+    float t;
+    if (forever) {
+      // Triangle wave green<->red (~8s period at 60fps) so it keeps moving
+      // across a VT switch.
+      const int ph = i % 480;
+      t = (ph < 240) ? static_cast<float>(ph) / 240.0f
+                     : static_cast<float>(480 - ph) / 240.0f;
+    } else {
+      t = (frames > 1) ? static_cast<float>(i) / static_cast<float>(frames - 1)
+                       : 1.0f;
+    }
+    glClearColor(t, 1.0f - t, 0.25f, 1.0f);  // green <-> red
     glClear(GL_COLOR_BUFFER_BIT);
     if (!eglSwapBuffers(dpy, surf)) {
       fprintf(stderr, "FAIL: eglSwapBuffers at frame %d (egl 0x%x)\n", i,
@@ -137,7 +157,7 @@ int main(int argc, char** argv) {
       break;
     }
   }
-  printf("OK: presented %d frames\n", frames);
+  printf("OK: presented %d frames\n", i);
 
   // --- teardown ------------------------------------------------------------
   // EGL teardown (incl. eglTerminate) is the display owner's job and must
