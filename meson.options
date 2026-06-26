@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+option('drm_cxx_root',
+  type        : 'string',
+  value       : '/mnt/raid10/workspace-automation/app/drm-cxx/builddir',
+  description  : 'Path to a drm-cxx build dir (contains the drm-cxx/ header symlink and src/libdrm-cxx.so)')
