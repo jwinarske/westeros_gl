@@ -344,8 +344,11 @@ bool armFlipLocked(WstGLCtxImpl* c, WindowState& w, drm::gbm::Buffer buf) {
   uint32_t fb = addFb(c->drmFd, buf.raw());
   if (!fb)
     return false;
-  int ret =
-      drmModePageFlip(c->drmFd, c->crtcId, fb, DRM_MODE_PAGE_FLIP_EVENT, &w);
+  // user_data MUST be the drm::PageFlip instance: its dispatch() trampoline
+  // (page_flip_handler_v2) casts the flip's user_data to PageFlip* to reach the
+  // handler. The window is identified by c->flipInflight, not user_data.
+  int ret = drmModePageFlip(c->drmFd, c->crtcId, fb, DRM_MODE_PAGE_FLIP_EVENT,
+                            &c->pageFlip.value());
   if (ret) {
     WGL_ERR("drmModePageFlip failed: %d", ret);
     return false;
@@ -519,6 +522,41 @@ EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
       armPresent(g_ctx, gs);  // re-takes g_ctx->lock internally
   }
   return ok;
+}
+
+EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface) {
+  static auto real = reinterpret_cast<EGLBoolean (*)(EGLDisplay, EGLSurface)>(
+      dlsym(RTLD_NEXT, "eglDestroySurface"));
+  if (!real) {
+    WGL_ERR("dlsym(eglDestroySurface) failed");
+    return EGL_FALSE;
+  }
+
+  // Before Mesa tears down the surface's bos, drop our holds on this window's
+  // buffers and detach it from the flip dispatcher. The locks are held across
+  // the real call so the dispatch thread cannot touch this gbm state while Mesa
+  // destroys it (the dispatch thread never takes g_ctxLock, so no inversion).
+  std::lock_guard<std::mutex> g(g_ctxLock);
+  if (g_ctx) {
+    std::lock_guard<std::mutex> lk(g_ctx->lock);
+    auto it = g_ctx->eglSurfaceToGbm.find(surface);
+    if (it != g_ctx->eglSurfaceToGbm.end()) {
+      struct gbm_surface* gs = it->second;
+      g_ctx->eglSurfaceToGbm.erase(it);
+      auto wit = g_ctx->windows.find(gs);
+      if (wit != g_ctx->windows.end()) {
+        WindowState& w = wit->second;
+        if (g_ctx->flipInflight == &w)
+          g_ctx->flipInflight = nullptr;
+        w.boNext.reset();
+        w.boPending.reset();
+        w.boOnScreen.reset();
+        w.flipPending = false;
+        w.modeset = false;
+      }
+    }
+  }
+  return real(dpy, surface);
 }
 
 }  // extern "C"  (EGL interposers)

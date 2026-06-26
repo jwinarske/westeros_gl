@@ -33,6 +33,7 @@
 
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
+#include <gbm.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -89,10 +90,28 @@ int main(int argc, char** argv) {
                             EGL_ALPHA_SIZE,
                             0,
                             EGL_NONE};
-  EGLConfig cfg;
+  // On the gbm platform the chosen config's EGL_NATIVE_VISUAL_ID must equal the
+  // gbm surface's format (XRGB8888, what the backend creates), or
+  // eglCreateWindowSurface returns EGL_BAD_MATCH. eglChooseConfig alone may
+  // return a differently-formatted (e.g. 10-bit) config first, so match it.
+  EGLConfig configs[64];
   EGLint nCfg = 0;
-  CHECK(eglChooseConfig(dpy, cfgAttr, &cfg, 1, &nCfg) && nCfg > 0,
+  CHECK(eglChooseConfig(dpy, cfgAttr, configs, 64, &nCfg) && nCfg > 0,
         "eglChooseConfig");
+  EGLConfig cfg = nullptr;
+  for (EGLint i = 0; i < nCfg; ++i) {
+    EGLint vid = 0;
+    if (eglGetConfigAttrib(dpy, configs[i], EGL_NATIVE_VISUAL_ID, &vid) &&
+        vid == static_cast<EGLint>(GBM_FORMAT_XRGB8888)) {
+      cfg = configs[i];
+      break;
+    }
+  }
+  if (!cfg) {
+    fprintf(stderr,
+            "FAIL: no EGLConfig with XRGB8888 native visual (%d cfgs)\n", nCfg);
+    return 1;
+  }
 
   EGLSurface surf =
       eglCreateWindowSurface(dpy, cfg, (EGLNativeWindowType)nw, nullptr);
