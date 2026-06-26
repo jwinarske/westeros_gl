@@ -84,6 +84,7 @@
 #include <drm-cxx/gbm/device.hpp>
 #include <drm-cxx/gbm/surface.hpp>
 #include <drm-cxx/modeset/page_flip.hpp>
+#include <drm-cxx/session/seat.hpp>
 
 #include <drm_fourcc.h>
 #include <gbm.h>
@@ -177,7 +178,13 @@ struct WindowState {
 // the chosen connector/CRTC/mode, and the async-present machinery.
 // --------------------------------------------------------------------------
 struct WstGLCtxImpl {
-  std::optional<drm::Device> dev;          // drm-cxx device (owns the DRM fd)
+  // Optional libseat session for VT-switch survival. Declared FIRST so it is
+  // destroyed LAST: it owns the revocable device fd (via take_device), which
+  // the gbm device, the drm Device (from_fd, non-owning) and PageFlip all
+  // reference, so it must outlive them.
+  std::optional<drm::session::Seat> seat;
+
+  std::optional<drm::Device> dev;          // from_fd(seat) or open() fallback
   std::optional<drm::gbm::GbmDevice> gbm;  // gbm device on the same fd
   int drmFd = -1;
 
@@ -192,9 +199,10 @@ struct WstGLCtxImpl {
   std::map<EGLSurface, struct gbm_surface*> eglSurfaceToGbm;
   std::map<struct gbm_surface*, WindowState> windows;
   WindowState* flipInflight = nullptr;  // window awaiting flip-complete
+  bool paused = false;  // true while VT-switched away (seat disabled)
   std::mutex lock;
 
-  // Async page-flip dispatcher (its own thread).
+  // Async page-flip dispatcher (its own thread); also pumps the seat fd.
   std::optional<drm::PageFlip> pageFlip;
   std::thread presentThread;
   std::atomic<bool> presentRun{false};
@@ -384,6 +392,9 @@ void armPresent(WstGLCtxImpl* c, struct gbm_surface* gs) {
   drm::gbm::Buffer buf = std::move(*locked);
 
   std::lock_guard<std::mutex> lk(c->lock);
+  if (c->paused)  // VT-switched away: no DRM master, drop the frame (buf
+                  // releases)
+    return;
   auto it = c->windows.find(gs);
   if (it == c->windows.end())  // window destroyed while unlocked; buf releases
     return;
@@ -582,16 +593,38 @@ WstGLCtx* WstGLInit(void) {
     return nullptr;
   }
 
-  // --- drm-cxx: open device + negotiate capabilities ---------------------
-  auto opened = drm::Device::open(card);
-  if (!opened) {
-    WGL_ERR("drm::Device::open(%s) failed: %s", card,
-            opened.error().message().c_str());
-    delete c;
-    return nullptr;
+  // --- acquire the DRM device --------------------------------------------
+  // Prefer libseat: it hands out a revocable fd and signals VT pause/resume, so
+  // the display survives VT switches. preserve_fd_across_resume keeps the SAME
+  // fd across the cycle (logind/seatd revoke only the master capability), which
+  // is essential here -- it keeps the gbm device and Westeros's EGL state
+  // valid, so resume only has to re-modeset. Falls back to a direct open +
+  // drmSetMaster when no seat backend is available (no logind/seatd, headless).
+  if (auto s = drm::session::Seat::open()) {
+    c->seat.emplace(std::move(*s));
+    drm::session::TakeDeviceOpts opts;
+    opts.preserve_fd_across_resume = true;
+    if (auto h = c->seat->take_device(card, opts)) {
+      c->dev.emplace(drm::Device::from_fd(h->fd));
+      c->drmFd = h->fd;
+      WGL_LOG(1, "acquired %s via libseat (fd %d, VT-switch aware)", card,
+              h->fd);
+    } else {
+      WGL_LOG(1, "seat take_device(%s) failed; opening directly", card);
+      c->seat.reset();
+    }
   }
-  c->dev = std::move(opened.value());
-  c->drmFd = c->dev->fd();
+  if (!c->dev) {
+    auto opened = drm::Device::open(card);
+    if (!opened) {
+      WGL_ERR("drm::Device::open(%s) failed: %s", card,
+              opened.error().message().c_str());
+      delete c;
+      return nullptr;
+    }
+    c->dev.emplace(std::move(opened.value()));
+    c->drmFd = c->dev->fd();
+  }
 
   if (auto r = c->dev->enable_universal_planes(); !r)
     WGL_LOG(1, "enable_universal_planes: %s (continuing)",
@@ -621,6 +654,66 @@ WstGLCtx* WstGLInit(void) {
   c->pageFlip->set_handler([c](uint32_t crtc_id, uint64_t, uint64_t) {
     onFlipComplete(c, crtc_id);
   });
+
+  // --- VT-switch handling: pump the seat fd from the flip dispatcher and
+  //     re-modeset on resume. Set up before the thread starts (add_source and
+  //     dispatch must not run concurrently on the same PageFlip).
+  if (c->seat) {
+    c->seat->set_pause_callback([c] {
+      // VT switched away: DRM master revoked. Stop scanning out; an in-flight
+      // flip will never complete, so drop the flip state.
+      std::lock_guard<std::mutex> lk(c->lock);
+      c->paused = true;
+      if (c->flipInflight) {
+        c->flipInflight->flipPending = false;
+        c->flipInflight = nullptr;
+      }
+      WGL_LOG(1, "seat paused (VT switched away)");
+    });
+    c->seat->set_resume_callback([c](std::string_view, int new_fd) {
+      std::lock_guard<std::mutex> lk(c->lock);
+      // preserve_fd keeps the same fd; adopt + rebind only if it ever changes.
+      if (new_fd != c->drmFd) {
+        c->drmFd = new_fd;
+        c->dev.emplace(drm::Device::from_fd(new_fd));
+        if (c->pageFlip)
+          if (auto r = c->pageFlip->rebind(*c->dev); !r)
+            WGL_LOG(1, "resume rebind: %s", r.error().message().c_str());
+      }
+      // Client caps and the CRTC mode are reset while inactive; restore them.
+      if (c->dev) {
+        if (auto r = c->dev->enable_universal_planes(); !r)
+          WGL_LOG(1, "resume enable_universal_planes: %s",
+                  r.error().message().c_str());
+        if (auto r = c->dev->enable_atomic(); !r)
+          WGL_LOG(1, "resume enable_atomic: %s", r.error().message().c_str());
+      }
+      for (auto& [gs, w] : c->windows) {
+        w.flipPending = false;
+        w.boPending.reset();
+        w.boNext.reset();
+        // Re-modeset now from the last-presented buffer (its FB survives on the
+        // preserved fd) so the display restores even without a new frame; if
+        // that fails, let the next frame re-modeset.
+        w.modeset = false;
+        if (w.boOnScreen) {
+          uint32_t fb = addFb(c->drmFd, w.boOnScreen->raw());
+          if (fb && drmModeSetCrtc(c->drmFd, c->crtcId, fb, 0, 0,
+                                   &c->connectorId, 1, &c->mode) == 0)
+            w.modeset = true;
+        }
+      }
+      c->flipInflight = nullptr;
+      c->paused = false;
+      WGL_LOG(1, "seat resumed (display restored)");
+    });
+    if (int pfd = c->seat->poll_fd(); pfd >= 0) {
+      if (auto r = c->pageFlip->add_source(pfd, [c] { c->seat->dispatch(); });
+          !r)
+        WGL_LOG(1, "seat add_source: %s", r.error().message().c_str());
+    }
+  }
+
   c->presentRun.store(true, std::memory_order_relaxed);
   c->presentThread = std::thread([c] {
     while (c->presentRun.load(std::memory_order_relaxed)) {

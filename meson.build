@@ -12,7 +12,11 @@ cc = meson.get_compiler('cpp')
 # Point -Ddrm_cxx_root at a drm-cxx *build* dir that contains both the
 # `drm-cxx` -> src header symlink and a built libdrm-cxx.so under src/.
 drm_cxx_root = get_option('drm_cxx_root')
-drm_cxx_inc  = include_directories(drm_cxx_root, is_system : true)
+# Two include roots: drm_cxx_root resolves <drm-cxx/...>; drm_cxx_root/drm-cxx
+# resolves the headers' own internal quote-includes (e.g. session/seat.hpp ->
+# "input/seat.hpp").
+drm_cxx_inc  = include_directories(drm_cxx_root,
+  join_paths(drm_cxx_root, 'drm-cxx'), is_system : true)
 drm_cxx_lib  = cc.find_library('drm-cxx',
   dirs : join_paths(meson.current_source_dir(), drm_cxx_root, 'src'),
   required : true)
