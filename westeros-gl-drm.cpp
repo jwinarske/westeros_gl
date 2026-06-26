@@ -396,7 +396,11 @@ void armPresent(WstGLCtxImpl* c, struct gbm_surface* gs) {
     int ret = drmModeSetCrtc(c->drmFd, c->crtcId, fb, 0, 0, &c->connectorId, 1,
                              &c->mode);
     if (ret) {
-      WGL_ERR("drmModeSetCrtc failed: %d", ret);
+      WGL_ERR(
+          "drmModeSetCrtc failed: %d (scanout %ux%u vs mode %dx%d -- the "
+          "framebuffer must cover the mode; size the output to it)",
+          ret, gbm_bo_get_width(buf.raw()), gbm_bo_get_height(buf.raw()),
+          c->mode.hdisplay, c->mode.vdisplay);
       return;
     }
     w.modeset = true;
