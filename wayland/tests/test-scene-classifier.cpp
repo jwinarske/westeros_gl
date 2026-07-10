@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 The westeros-gl Contributors
 //
-// T-U13 -- SceneClassifier predicate and hysteresis (plan.md 3.6). Pure logic,
+// SceneClassifier predicate and hysteresis. Pure logic,
 // no compositor needed.
 #include "scene_classifier.hpp"
 

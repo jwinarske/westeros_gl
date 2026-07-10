@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 The westeros-gl Contributors
 //
-// T-U04 -- WstGL API-surface contract for the Wayland provider.
+// WstGL API-surface contract for the Wayland provider.
 //
 // Two guarantees, verified without a compositor:
 //
@@ -12,7 +12,7 @@
 //     resolve them, so a dropped export fails this test's link (the provider is
 //     also built with -Wl,--no-undefined).
 //
-//  2. Pixmap not-supported tolerance (N3). The Wayland backend has no SoC video
+//  2. Pixmap not-supported tolerance. The Wayland backend has no SoC video
 //     pixmap path. render-gl gates its whole native-pixmap texture path on
 //     WstGLGetNativePixmap returning true; a false return makes it fall back,
 //     and surface->nativePixmap stays null so the other pixmap entry points are
@@ -76,6 +76,6 @@ int main() {
   if (failures == 0)
     std::printf(
         "api-surface: 8 WstGL symbols exported; pixmap path reports unsupported, "
-        "R3 callers tolerated\n");
+        "render-gl callers tolerated\n");
   return failures ? 1 : 0;
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# verify-upstream-refs.sh -- guard the grounding references (R1..R12) that the
+# verify-upstream-refs.sh -- guard the upstream code locations (R1..R12) that the
 # Wayland-nested WstGL provider is built against.
 #
 # Each reference is a FACT (a symbol / call site) that must exist in a specific

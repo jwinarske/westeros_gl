@@ -29,7 +29,7 @@
  * lifecycle: WstGLCreateNativeWindow maps a fixed-size xdg_toplevel, blocks on
  * the first configure, and returns a wl_egl_window for the renderer to draw
  * into. The EGL shadow symbols and frame pacing arrive in later work; the
- * pixmap entry points are unsupported (N3).
+ * pixmap entry points are unsupported.
  *
  * Parent socket selection: WSTGL_PARENT_DISPLAY overrides WAYLAND_DISPLAY.
  *
@@ -230,7 +230,7 @@ struct WstGLCtxImpl {
 
   PaceStats stats;
 
-  // dmabuf negotiation seeding (plan 3.7): the parent's default feedback and
+  // dmabuf negotiation seeding: the parent's default feedback and
   // the FormatTable derived from it (computed once, after the EGLDisplay is up).
   wl_proxy* dmabufFeedback = nullptr;
   DmabufFeedback feedback;
@@ -241,7 +241,7 @@ struct WstGLCtxImpl {
   // hotplug re-issue). Set from the dispatch thread; consumed on the query path.
   std::atomic<bool> formatTableDirty{true};
 
-  // BufferBridge (plan 3.5): client dmabuf key -> cached parent wl_buffer, and
+  // BufferBridge: client dmabuf key -> cached parent wl_buffer, and
   // the reverse for the parent's wl_buffer.release event. Release chaining holds
   // the client buffer until the parent releases the bridged one and it is no
   // longer the attached frame; released keys queue for the renderer module to
@@ -269,7 +269,7 @@ struct WstGLCtxImpl {
   // dispatch. The dispatch thread holds it only around dispatch_queue_pending.
   std::mutex dispatchLock;
 
-  // Single nested toplevel (N1). Lifetime guarded by g_ctxLock.
+  // Single nested toplevel. Lifetime guarded by g_ctxLock.
   NativeWindow* window = nullptr;
 };
 
@@ -369,7 +369,7 @@ struct NativeWindow {
   wl_proxy* videoSubsurface = nullptr;  // wl_subsurface, child of `surface`
   wl_proxy* videoViewport = nullptr;    // wp_viewport (scales to the rect)
 
-  // Explicit sync objects bound to the video surface (plan 3.9).
+  // Explicit sync objects bound to the video surface.
   wl_proxy* syncobjSurface = nullptr;   // wp_linux_drm_syncobj_surface_v1
   wl_proxy* acquireTimeline = nullptr;  // wp_linux_drm_syncobj_timeline_v1
   wl_proxy* releaseTimeline = nullptr;
@@ -667,7 +667,7 @@ void onStatsSignal(int /*sig*/) {
   }
 }
 
-// ── dmabuf negotiation seeding (plan 3.7) ────────────────────────────────────
+// ── dmabuf negotiation seeding ─────────────────────────────────────────────
 
 constexpr uint32_t kTrancheScanout = 1;  // ZWP..._FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT
 constexpr size_t kFormatTableEntry = 16;  // format(4) + pad(4) + modifier(8)
@@ -842,7 +842,7 @@ void computeFormatTable(WstGLCtxImpl* c) {
           c->formatTable.size(), c->feedback.mainDevice);
 }
 
-// ── BufferBridge + Tier 2 passthrough (plan 3.5/3.6) ─────────────────────────
+// ── BufferBridge + Tier 2 passthrough ──────────────────────────────────────
 
 // wl_buffer.release for a bridged parent buffer: the parent is done reading it
 // (implicit sync -> GPU reads complete; explicit sync -> after the release
@@ -902,7 +902,7 @@ wl_proxy* bridgeCreateParentBuffer(WstGLCtxImpl* c, uint32_t format,
   return buffer;
 }
 
-// ── Explicit sync (plan 3.9) ─────────────────────────────────────────────────
+// ── Explicit sync ──────────────────────────────────────────────────────────
 // Applied to the Tier 1 video subsurface: we own that surface and every commit
 // carries a dmabuf, so it can require acquire/release points without clashing
 // with Mesa's own explicit-sync handling of the composite toplevel.
@@ -999,7 +999,7 @@ int syncFileFromTimelinePoint(WstGLCtxImpl* c, uint32_t handle, uint64_t point) 
 }
 
 // Bridge implicit sync to the parent's explicit sync for one video frame
-// (plan 3.9). Acquire: import the client dmabuf's write fence so the parent
+// Acquire: import the client dmabuf's write fence so the parent
 // waits for the client's GPU writes before reading (falling back to signaling
 // the point when the buffer carries no fence). Release: chain the parent's read
 // fence from the previous frame back into the buffer so a client rewrite waits
@@ -1546,7 +1546,7 @@ void* WstGLCreateNativeWindow(WstGLCtx* ctx, int /*x*/, int /*y*/, int width,
 
   {
     std::lock_guard<std::mutex> g(g_ctxLock);
-    c->window = w;  // single toplevel (N1)
+    c->window = w;  // single toplevel
   }
 
   // Ask the parent for per-surface dmabuf feedback: for a scanout-candidate
@@ -1819,7 +1819,7 @@ bool WstGLSetVideoSurface(WstGLCtx* ctx, void* key, int x, int y, int width,
                          vv, 0, buf, 0, 0);
   wl_proxy_marshal_flags(w->videoSurface, wl_surface_traits::Op::Damage, nullptr,
                          vv, 0, 0, 0, width, height);
-  // Explicit sync (plan 3.9): with a syncobj manager present, gate this dmabuf
+  // Explicit sync: with a syncobj manager present, gate this dmabuf
   // commit on acquire/release points; otherwise implicit dmabuf reservations
   // order it (no behavior change).
   if (explicitSyncEnabled(c) && ensureExplicitSync(c, w, w->videoSurface))

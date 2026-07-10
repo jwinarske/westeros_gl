@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 The westeros-gl Contributors
 //
-// scene_classifier.hpp -- Tier decision for the Wayland nested backend
-// (plan.md 3.6). Pure logic, no Wayland or Westeros dependencies: the renderer
+// scene_classifier.hpp -- Tier decision for the Wayland nested backend.
+// Pure logic, no Wayland or Westeros dependencies: the renderer
 // module feeds it a per-frame SceneSnapshot and it returns the tier, applying
 // promotion hysteresis and immediate demotion. Kept header-only so it can be
 // unit-tested in isolation and compiled into the renderer module.
@@ -27,7 +27,7 @@ struct SceneSnapshot {
   bool tier1Active = false;         // a wl_vpc hole-punch subsurface is active
 };
 
-// The Tier 2 predicate (plan.md 3.6): every condition must hold.
+// The Tier 2 predicate: every condition must hold.
 inline bool qualifiesTier2(const SceneSnapshot& s) {
   return s.visibleSurfaceCount == 1 && s.soleSurfaceIsDmabuf &&
          s.formatScanoutEligible && s.opaque && s.untransformed &&

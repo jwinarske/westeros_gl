@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-# Pure-Wayland nested WstGL provider + renderer module + runner (see ../plan.md).
-# Phase 0 scaffolding: deliverables D1-D4 build as stubs so `-Dbackend=wayland`
-# configures and links green (gate G-P0) under -Dprovider=wayland; real
-# behavior lands per phase.
+# Pure-Wayland nested WstGL provider + renderer module + runner, built under
+# -Dprovider=wayland. When a Westeros checkout is absent the renderer module and
+# runner build as placeholders so the target set stays complete.
 #
 # egl_dep and dl_dep come from the parent meson.build (common to every backend).
 
@@ -68,14 +67,14 @@ wcs_foreign_ifaces = custom_target('xdg-shell-protocol',
   output  : 'xdg-shell-protocol.c',
   command : [wl_scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
 
-# westeros-gl.h lives at the repo root; wstgl-wayland.h (D3) lives here; the
+# westeros-gl.h lives at the repo root; wstgl-wayland.h lives here; the
 # generated headers land in this target's build dir.
 wl_inc = [include_directories('..', '.'), wcs_fw_inc]
 
-# --- Westeros (for the renderer module D2 and the runner D4) -----------------
+# --- Westeros (for the renderer module and the runner) ----------------------
 # Both the real renderer module and the real runner need a Westeros checkout
 # (-Dwesteros_root): headers plus a built libwesteros_compositor under .libs/.
-# When absent, D2/D4 build as placeholders so the target set stays complete.
+# When absent, the renderer module and runner build as placeholders.
 westeros_root  = get_option('westeros_root')
 westeros_lib   = cc.find_library('westeros_compositor',
   dirs : join_paths(meson.current_source_dir(), '..', westeros_root, '.libs'),
@@ -85,11 +84,11 @@ if have_westeros
   westeros_inc = include_directories(join_paths('..', westeros_root),
     is_system : true)
 else
-  message('Westeros not found (-Dwesteros_root); D2/D4 build as placeholders')
+  message('Westeros not found (-Dwesteros_root); renderer module and runner build as placeholders')
 endif
 
-# Verify the generated bindings compile against the wl/ framework (RK-6: guards
-# the ArgType::NewId LP64 defect class -- absent in the pinned wcs, locked here).
+# Verify the generated bindings compile against the wl/ framework: guards the
+# ArgType::NewId LP64 defect class -- absent in the pinned wcs, locked here.
 static_library('wcs-generated-check',
   'wcs-generated-check.cpp',
   wcs_generated,
@@ -98,7 +97,7 @@ static_library('wcs-generated-check',
   build_by_default : true,
   install : false)
 
-# D1: libwesteros_gl.so -- Wayland provider (same soname as the DRM backend).
+# libwesteros_gl.so -- Wayland provider (same soname as the DRM backend).
 # The generated bindings are listed as sources so meson generates them first and
 # adds their build dir to the include path.
 westeros_gl = shared_library('westeros_gl',
@@ -109,7 +108,7 @@ westeros_gl = shared_library('westeros_gl',
   dependencies : [wl_client_dep, wl_egl_dep, egl_dep, dl_dep, libdrm_dep],
   install    : true)
 
-# D2: libwesteros_render_wcs.so -- renderer module loaded via
+# libwesteros_render_wcs.so -- renderer module loaded via
 # WstCompositorSetRendererModule (westeros-compositor.h:215-222). The real module
 # delegates to the stock render-gl and overrides only the dmabuf negotiation,
 # answering from the provider's FormatTable; it needs the WstRenderer vtable from
@@ -127,10 +126,10 @@ else
     install    : true)
 endif
 
-# D3: extension header (seat wiring, tier control, stats query).
+# Extension header (seat wiring, tier control, stats query).
 install_headers('wstgl-wayland.h')
 
-# D4: westeros-desktop runner binary. Real runner when Westeros is present, else
+# westeros-desktop runner binary. Real runner when Westeros is present, else
 # a placeholder (see the detection block above).
 if have_westeros
   executable('westeros-desktop',

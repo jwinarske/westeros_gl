@@ -4,7 +4,7 @@
 // Compile-check for the wcs-generated client bindings. Including every
 // generated header in one translation unit proves they compile against the
 // header-only wl/ framework at the project's C++ standard. This also locks the
-// RK-6 guard: the ArgType::NewId LP64 defect class (a truncating `.n` read of a
+// Guards the ArgType::NewId LP64 defect class (a truncating `.n` read of a
 // new_id event argument) is absent in the pinned wcs -- every generated event
 // path reads object/new_id args via the 64-bit `wl_argument::o` member. If a
 // future wcs bump reintroduces the defect, the generated code fails to build

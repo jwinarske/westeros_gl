@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 The westeros-gl Contributors
 //
-// Tier 2 buffer release chaining (plan 3.5): a passed-through buffer's client
+// Tier 2 buffer release chaining: a passed-through buffer's client
 // key is not released until the parent releases the bridged buffer and it is no
 // longer the attached frame. Attach A then B; the parent releases A, so A drains
 // as released while B (still attached) is held. Skips without a host.

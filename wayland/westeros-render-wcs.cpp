@@ -3,7 +3,7 @@
 //
 // westeros-render-wcs.cpp
 //
-// Renderer module (D2). Westeros loads it via WstCompositorSetRendererModule
+// Renderer module. Westeros loads it via WstCompositorSetRendererModule
 // (the "renderer_init" entry point). It delegates the GL composite path to the
 // stock render-gl module and layers two things on top:
 //

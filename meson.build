@@ -9,7 +9,7 @@ cc = meson.get_compiler('cpp')
 
 # Which WstGL provider to build. Both backends implement the same westeros-gl.h
 # C ABI and produce the same libwesteros_gl.so.0 soname; they are mutually
-# exclusive at runtime (load one or the other). See plan.md.
+# exclusive at runtime (load one or the other).
 provider = get_option('provider')
 
 # --- deps common to every backend --------------------------------------------
@@ -64,6 +64,6 @@ if provider == 'drm'
     install      : false)
 
 elif provider == 'wayland'
-  # Pure-Wayland nested provider + renderer module + runner (plan.md D1-D4).
+  # Pure-Wayland nested provider + renderer module + runner.
   subdir('wayland')
 endif

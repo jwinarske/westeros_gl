@@ -3,7 +3,7 @@
 //
 // Placeholder westeros-desktop, built only when a Westeros compositor library
 // is not available at configure time (-Dwesteros_root). The real runner in
-// westeros-desktop.cpp links libwesteros_compositor; this keeps the D4 target
+// westeros-desktop.cpp links libwesteros_compositor; this keeps the runner target
 // present so the build stays green without a Westeros tree.
 #include <cstdio>
 

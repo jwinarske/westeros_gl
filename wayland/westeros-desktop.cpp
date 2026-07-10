@@ -19,7 +19,7 @@
 //   WSTGL_FRAMERATE         nested frame rate    (optional)
 //   WSTGL_TITLE             toplevel title       (consumed by the provider)
 //
-// Exit codes (N-06): 0 clean shutdown; 70 compositor create/config/start
+// Exit codes: 0 clean shutdown; 70 compositor create/config/start
 // failure.
 #include "wstgl-wayland.h"  // WstGLSetShutdownCallback (pulls in westeros-gl.h)
 

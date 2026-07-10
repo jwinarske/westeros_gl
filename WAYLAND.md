@@ -23,14 +23,14 @@ renderer draws into a `wl_egl_window` backed by the parent, and the composite
 output is mapped as a toplevel. Nothing in Westeros is patched — its render-gl
 module is reused as-is.
 
-Deliverables:
+Artifacts:
 
-| | Artifact | Role |
-|---|---|---|
-| D1 | `libwesteros_gl.so` | Wayland WstGL provider + EGL shadow symbols |
-| D2 | `libwesteros_render_wcs.so` | renderer module: dmabuf seeding + Tier 1/2 policy |
-| D3 | `wstgl-wayland.h` | C extension API (shutdown, tiers, stats, passthrough) |
-| D4 | `westeros-desktop` | runner: creates the `WstCompositor`, wires config |
+| Artifact | Role |
+|---|---|
+| `libwesteros_gl.so` | Wayland WstGL provider + EGL shadow symbols |
+| `libwesteros_render_wcs.so` | renderer module: dmabuf seeding + Tier 1/2 policy |
+| `wstgl-wayland.h` | C extension API (shutdown, tiers, stats, passthrough) |
+| `westeros-desktop` | runner: creates the `WstCompositor`, wires config |
 
 Client bindings are generated from Wayland XML by
 [`wayland-cxx-scanner`](../wayland-cxx-scanner) (wcs) at build time.
@@ -43,12 +43,12 @@ Client bindings are generated from Wayland XML by
 ┌───────────────────────────── westeros-desktop process ─────────────────────────────┐
 │                                                                                     │
 │  WstCompositor (server display "westeros-0", ENABLE_LDBPROTOCOL)                     │
-│    └── libwesteros_render_wcs.so  (renderer module, D2)                             │
+│    └── libwesteros_render_wcs.so  (renderer module)                                 │
 │          ├── delegates all compositing to stock libwesteros_render_gl              │
 │          ├── answers client dmabuf queries from the FormatTable (seeding)          │
 │          └── SceneClassifier → Tier 2 passthrough / Tier 1 hole punch decisions    │
 │                                                                                     │
-│  libwesteros_gl.so  (provider, D1)                                                  │
+│  libwesteros_gl.so  (provider)                                                      │
 │    ├── one parent wl_display connection, private wl_event_queue                     │
 │    ├── binds xdg_wm_base / wl_compositor / wl_seat / zwp_linux_dmabuf_v1 /          │
 │    │        wp_viewporter / wl_subcompositor / wp_presentation / decoration         │
@@ -119,7 +119,7 @@ are recorded and exposed through `WstGLGetStatsJson` / `SIGUSR2`.
 ```bash
 meson setup build -Dprovider=wayland \
   -Dwcs_root=/path/to/wayland-cxx-scanner \
-  -Dwesteros_root=/path/to/westeros            # optional: enables D2/D4
+  -Dwesteros_root=/path/to/westeros            # optional: enables the renderer module + runner
 meson compile -C build
 meson test    -C build                         # unit tests (api-surface, scene-classifier)
 ```
@@ -225,10 +225,10 @@ upstream, out of scope here).
 |---|---|
 | `westeros-gl.h` | shared `WstGL*` C ABI (both backends) |
 | `wayland/westeros-gl-wayland.cpp` | provider: connection, xdg lifecycle, EGL shadows, pacing, FormatTable, BufferBridge, tiers |
-| `wayland/wstgl-wayland.h` | Wayland-backend C extension API (D3) |
-| `wayland/westeros-render-wcs.cpp` | renderer module: seeding + SceneClassifier wiring (D2) |
+| `wayland/wstgl-wayland.h` | Wayland-backend C extension API |
+| `wayland/westeros-render-wcs.cpp` | renderer module: seeding + SceneClassifier wiring |
 | `wayland/scene_classifier.hpp` | pure Tier decision logic |
-| `wayland/westeros-desktop.cpp` | runner (D4) |
+| `wayland/westeros-desktop.cpp` | runner |
 | `wayland/tests/` | test suite (unit, mock-based, live) + `harness.hpp` |
 | `wayland/meson.build` | wcs generation + all Wayland targets |
 | `tools/verify-upstream-refs.sh` | grounding-reference gate against the pinned Westeros |

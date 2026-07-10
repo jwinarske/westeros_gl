@@ -2,9 +2,9 @@
 // Copyright (c) 2026 The westeros-gl Contributors
 //
 // wstgl-wayland.h -- small C extension to the WstGL contract for the
-// Wayland-nested backend (D3). Adds seat-callback wiring for input injection,
-// tier control, and a stats query on top of westeros-gl.h (plan.md sections
-// 3.8-3.10). The signatures below are a Phase 0 skeleton and WILL change.
+// Wayland-nested backend. Adds seat-callback wiring for input injection, tier
+// control, tiered passthrough, resize, and a stats query on top of
+// westeros-gl.h.
 #ifndef WSTGL_WAYLAND_H_
 #define WSTGL_WAYLAND_H_
 
@@ -16,11 +16,11 @@
 extern "C" {
 #endif
 
-// --- Tier control (WSTGL_TIER_MAX, plan.md 3.6/3.10) -------------------------
+// --- Tier control (WSTGL_TIER_MAX) -----------------------------------------
 // 0 = composite only, 1 = +hole punch, 2 = +fullscreen bypass.
 void WstGLSetTierMax(WstGLCtx* ctx, int tierMax);
 
-// --- Shutdown notification (plan.md 3.3, N-06) ------------------------------
+// --- Shutdown notification -------------------------------------------------
 // The callback fires once when the nested session should end: the parent closed
 // the toplevel, the parent connection dropped, or the parent raised a protocol
 // error. It runs on the provider's dispatch thread and MUST NOT call WstGLTerm
@@ -30,8 +30,8 @@ void WstGLSetShutdownCallback(WstGLCtx* ctx,
                               WstGLShutdownCallback cb,
                               void* userData);
 
-// Why the session ended, for the supervisor exit-code contract (N-06). Process-
-// scoped and readable after the compositor is torn down; the runner maps it to
+// Why the session ended, for the supervisor exit-code contract. Process-scoped
+// and readable after the compositor is torn down; the runner maps it to
 // an exit code (xdg close / signal -> 0, EOF -> 69, protocol error -> 75).
 typedef enum {
   WSTGL_SHUTDOWN_NONE = 0,           // still running, or ended by a signal
@@ -41,12 +41,12 @@ typedef enum {
 } WstGLShutdownReason;
 WstGLShutdownReason WstGLGetShutdownReason(WstGLCtx* ctx);
 
-// --- Stats (SIGUSR2 JSON dump, plan.md 3.10) --------------------------------
+// --- Stats (SIGUSR2 JSON dump) ---------------------------------------------
 // Fills a caller-owned buffer with a JSON stats snapshot (tier residency,
 // bridge table, fd counters, frame times); returns the number of bytes needed.
 int WstGLGetStatsJson(WstGLCtx* ctx, char* buf, int bufLen);
 
-// --- dmabuf negotiation seeding (plan.md 3.7) -------------------------------
+// --- dmabuf negotiation seeding --------------------------------------------
 // A dmabuf format and the modifiers a nested client should allocate with so its
 // buffers are EGL-importable here and, where possible, scanout-eligible on the
 // parent. Seeded from intersection(parent dmabuf scanout tranche, local EGL
@@ -67,7 +67,7 @@ int WstGLGetDmabufFormats(WstGLCtx* ctx, const WstGLDmabufFormat** formats);
 // parent reported none (e.g. no linux-dmabuf v4 feedback).
 uint64_t WstGLGetDmabufMainDevice(WstGLCtx* ctx);
 
-// --- Tier 2 passthrough (plan.md 3.5/3.6) -----------------------------------
+// --- Tier 2 passthrough ----------------------------------------------------
 // Bridge a client dmabuf to a parent wl_buffer (BufferBridge, cached by `key`)
 // and make it the pending passthrough frame: the next eglSwapBuffers attaches it
 // straight to the toplevel and skips the GL composite. The plane fds are dup'd,
@@ -82,14 +82,14 @@ bool WstGLPassthroughDmabuf(WstGLCtx* ctx, void* key, uint32_t format,
 // destroyed). Safe to call for an unknown key.
 void WstGLReleaseBridgedBuffer(WstGLCtx* ctx, void* key);
 
-// Release chaining (plan.md 3.5): fills `keys` (up to `maxKeys`) with the client
+// Release chaining: fills `keys` (up to `maxKeys`) with the client
 // buffer keys whose bridged parent buffer the parent has released and that are
 // no longer the attached frame, and returns the count. The renderer module polls
 // this on its own thread and sends wl_buffer.release to those clients -- so a
 // passed-through buffer is not reused until the parent is done reading it.
 int WstGLDrainReleasedBuffers(WstGLCtx* ctx, void** keys, int maxKeys);
 
-// --- Tier 1 hole punch (plan.md 3.6) ----------------------------------------
+// --- Tier 1 hole punch -----------------------------------------------------
 // Route a wl_vpc-style video dmabuf to a wl_subsurface placed below the
 // composite toplevel, positioned and scaled to the (x, y, width, height) rect.
 // The composite GL pass must render an alpha-0 hole at the same rect so the
@@ -105,7 +105,7 @@ bool WstGLSetVideoSurface(WstGLCtx* ctx, void* key, int x, int y, int width,
 // composite again. Takes effect on the toplevel's next commit.
 void WstGLHideVideoSurface(WstGLCtx* ctx);
 
-// --- Resize (plan.md 8.1) ---------------------------------------------------
+// --- Resize ----------------------------------------------------------------
 // When the toplevel is resizable (WSTGL_RESIZABLE=1) the parent may request a
 // new size via xdg_toplevel.configure. If one is pending, fills *width/*height
 // with it, clears the pending flag, and returns true; the runner then drives
