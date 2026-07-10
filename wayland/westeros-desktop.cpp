@@ -119,9 +119,19 @@ int main(int /*argc*/, char** /*argv*/) {
 
   // The compositor drives its own render thread; idle here until a signal, a
   // parent close, the parent connection dropping, or the terminated callback.
+  // Also honor parent-driven resizes (WSTGL_RESIZABLE): push the new size
+  // through WstCompositorResolutionChange from this thread (not the provider's
+  // dispatch thread, which would deadlock against the reconfigure).
   const timespec tick{0, 20 * 1000 * 1000};  // 20 ms
-  while (g_running.load())
+  while (g_running.load()) {
+    int rw = 0, rh = 0;
+    if (WstGLGetPendingResize(nullptr, &rw, &rh)) {
+      WstCompositorResolutionChangeBegin(wctx);
+      WstCompositorResolutionChangeEnd(wctx, rw, rh);
+      std::fprintf(stderr, "westeros-desktop: resized to %dx%d\n", rw, rh);
+    }
     nanosleep(&tick, nullptr);
+  }
 
   // Read the shutdown reason before tearing down (it is process-scoped and
   // survives, but read it here for clarity) and map to the supervisor contract.

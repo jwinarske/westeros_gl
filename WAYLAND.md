@@ -153,6 +153,8 @@ then connect with `WAYLAND_DISPLAY=westeros-0`.
 | `WSTGL_PARENT_DISPLAY` | `$WAYLAND_DISPLAY` | parent socket |
 | `WSTGL_TITLE` | `Westeros` | toplevel title |
 | `WSTGL_CONFIGURE_TIMEOUT_MS` | `2000` | wait for the first xdg configure |
+| `WSTGL_RESIZABLE` | `0` | `1` lifts the fixed size and honors parent resize configures |
+| `WSTGL_FULLSCREEN` | `0` | `1` asks the parent to fullscreen the toplevel |
 | `WSTGL_FRAME_TIMEOUT_MS` | `150` | occlusion heartbeat |
 | `WSTGL_TIER_MAX` | `2` | 0 = composite only, 1 = +hole punch, 2 = +passthrough |
 | `WSTGL_PROMOTE_FRAMES` | `3` | Tier 2 promotion hysteresis |

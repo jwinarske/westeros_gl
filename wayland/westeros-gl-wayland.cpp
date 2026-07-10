@@ -209,6 +209,12 @@ struct WstGLCtxImpl {
   // Frame timeout (occlusion heartbeat), from WSTGL_FRAME_TIMEOUT_MS.
   int frameTimeoutMs = 150;
 
+  // Pending resize from an xdg_toplevel.configure (resizable toplevels). Set on
+  // the dispatch thread, polled by the runner via WstGLGetPendingResize.
+  std::atomic<int> pendingResizeW{0};
+  std::atomic<int> pendingResizeH{0};
+  std::atomic<bool> resizePending{false};
+
   PaceStats stats;
 
   // dmabuf negotiation seeding (plan 3.7): the parent's default feedback and
@@ -288,6 +294,7 @@ struct NativeWindow {
   wl_egl_window* eglWindow = nullptr;
   int width = 0;
   int height = 0;
+  bool resizable = false;  // WSTGL_RESIZABLE: honor parent configure sizes
 
   // First-configure handshake: WstGLCreateNativeWindow (render thread) waits;
   // the xdg_surface.configure listener (dispatch thread) acks and signals.
@@ -363,11 +370,17 @@ const GenericFn kXdgSurfaceListener[] = {
 
 // xdg_toplevel events. v1 uses fixed geometry (min == max), so a configure size
 // suggestion is advisory; close initiates shutdown via the runner callback.
-void onToplevelConfigure(void* /*data*/, wl_proxy*, int32_t w, int32_t h,
+void onToplevelConfigure(void* data, wl_proxy*, int32_t w, int32_t h,
                          wl_array* /*states*/) {
-  if (w && h)
-    WGL_LOG(2, "toplevel configure suggests %dx%d (fixed size in v1, ignored)", w,
-            h);
+  auto* win = static_cast<NativeWindow*>(data);
+  if (win->resizable && w > 0 && h > 0 && (w != win->width || h != win->height)) {
+    win->ctx->pendingResizeW.store(w, std::memory_order_relaxed);
+    win->ctx->pendingResizeH.store(h, std::memory_order_relaxed);
+    win->ctx->resizePending.store(true, std::memory_order_release);
+    WGL_LOG(1, "toplevel configure %dx%d -> resize pending", w, h);
+  } else if (w && h) {
+    WGL_LOG(2, "toplevel configure suggests %dx%d (ignored)", w, h);
+  }
 }
 void onToplevelClose(void* data, wl_proxy*) {
   auto* win = static_cast<NativeWindow*>(data);
@@ -1247,11 +1260,21 @@ void* WstGLCreateNativeWindow(WstGLCtx* ctx, int /*x*/, int /*y*/, int width,
                          nullptr, tv, 0,
                          (title && title[0]) ? title : "Westeros");
 
-  // v1 fixed geometry: min == max pins the toplevel to the requested size.
-  wl_proxy_marshal_flags(w->xdgToplevel, xdg_toplevel_traits::Op::SetMinSize,
-                         nullptr, tv, 0, width, height);
-  wl_proxy_marshal_flags(w->xdgToplevel, xdg_toplevel_traits::Op::SetMaxSize,
-                         nullptr, tv, 0, width, height);
+  // Fixed geometry (min == max) pins the toplevel to the requested size unless
+  // WSTGL_RESIZABLE is set, in which case the parent may resize it and we honor
+  // the configure. WSTGL_FULLSCREEN asks the parent to fullscreen us (which then
+  // configures us at the output size).
+  const char* rz = getenv("WSTGL_RESIZABLE");
+  w->resizable = rz && rz[0] == '1';
+  if (!w->resizable) {
+    wl_proxy_marshal_flags(w->xdgToplevel, xdg_toplevel_traits::Op::SetMinSize,
+                           nullptr, tv, 0, width, height);
+    wl_proxy_marshal_flags(w->xdgToplevel, xdg_toplevel_traits::Op::SetMaxSize,
+                           nullptr, tv, 0, width, height);
+  }
+  if (const char* fs = getenv("WSTGL_FULLSCREEN"); fs && fs[0] == '1')
+    wl_proxy_marshal_flags(w->xdgToplevel, xdg_toplevel_traits::Op::SetFullscreen,
+                           nullptr, tv, 0, nullptr);
 
   // Request server-side decorations when the parent offers them; the configure
   // reply (handled on the dispatch thread) may downgrade to client-side, which
@@ -1555,6 +1578,17 @@ void WstGLHideVideoSurface(WstGLCtx* ctx) {
                          vv, 0);
   wl_display_flush(c->display.Get());
   w->videoState = NativeWindow::VideoState::Draining;
+}
+
+bool WstGLGetPendingResize(WstGLCtx* ctx, int* width, int* height) {
+  WstGLCtxImpl* c = resolveCtx(ctx);
+  if (!c || !c->resizePending.exchange(false, std::memory_order_acquire))
+    return false;
+  if (width)
+    *width = c->pendingResizeW.load(std::memory_order_relaxed);
+  if (height)
+    *height = c->pendingResizeH.load(std::memory_order_relaxed);
+  return true;
 }
 
 // ==========================================================================

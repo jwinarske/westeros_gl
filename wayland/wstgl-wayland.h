@@ -98,6 +98,14 @@ bool WstGLSetVideoSurface(WstGLCtx* ctx, void* key, int x, int y, int width,
 // composite again. Takes effect on the toplevel's next commit.
 void WstGLHideVideoSurface(WstGLCtx* ctx);
 
+// --- Resize (plan.md 8.1) ---------------------------------------------------
+// When the toplevel is resizable (WSTGL_RESIZABLE=1) the parent may request a
+// new size via xdg_toplevel.configure. If one is pending, fills *width/*height
+// with it, clears the pending flag, and returns true; the runner then drives
+// WstCompositorResolutionChange. Returns false when no resize is pending. Poll
+// it from the runner's main loop (the configure arrives on the dispatch thread).
+bool WstGLGetPendingResize(WstGLCtx* ctx, int* width, int* height);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
