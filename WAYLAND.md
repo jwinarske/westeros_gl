@@ -158,6 +158,7 @@ then connect with `WAYLAND_DISPLAY=westeros-0`.
 | `WSTGL_FRAME_TIMEOUT_MS` | `150` | occlusion heartbeat |
 | `WSTGL_TIER_MAX` | `2` | 0 = composite only, 1 = +hole punch, 2 = +passthrough |
 | `WSTGL_PROMOTE_FRAMES` | `3` | Tier 2 promotion hysteresis |
+| `WSTGL_EXPLICIT_SYNC` | on | use `linux-drm-syncobj-v1` on the video surface when the parent offers it; `0` forces implicit |
 | `WSTGL_STATS_SIGUSR2` | on | dump JSON stats to stderr on `SIGUSR2` |
 | `WESTEROS_GL_DEBUG` | `0` | provider log verbosity |
 | `WSTGL_RENDERER_MODULE` | `libwesteros_render_gl.so.0.0.0` | renderer the runner loads |

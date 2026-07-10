@@ -9,6 +9,7 @@
 wl_client_dep = dependency('wayland-client', required : true)
 wl_egl_dep    = dependency('wayland-egl',    required : true)
 glesv2_dep    = dependency('glesv2',         required : true)
+libdrm_dep    = dependency('libdrm',         required : true)  # drm syncobj (explicit sync)
 
 # --- wcs-generated client protocol bindings ---------------------------------
 # The scanner tool and header-only wl/ framework come from -Dwcs_root; the XML
@@ -47,6 +48,7 @@ wcs_protocols = [
   ['fractional-scale',   join_paths(wp_dir, 'staging/fractional-scale/fractional-scale-v1.xml')],
   ['linux-dmabuf',       join_paths(wp_dir, 'stable/linux-dmabuf/linux-dmabuf-v1.xml')],
   ['presentation-time',  join_paths(wp_dir, 'stable/presentation-time/presentation-time.xml')],
+  ['linux-drm-syncobj',  join_paths(wp_dir, 'staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml')],
 ]
 
 wcs_generated = []
@@ -104,7 +106,7 @@ westeros_gl = shared_library('westeros_gl',
   version    : '0.0.0',
   soversion  : '0',
   include_directories : wl_inc,
-  dependencies : [wl_client_dep, wl_egl_dep, egl_dep, dl_dep],
+  dependencies : [wl_client_dep, wl_egl_dep, egl_dep, dl_dep, libdrm_dep],
   install    : true)
 
 # D2: libwesteros_render_wcs.so -- renderer module loaded via

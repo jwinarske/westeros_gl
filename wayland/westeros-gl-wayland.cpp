@@ -49,6 +49,7 @@
 #include "fractional_scale_client.hpp"
 #include "linux_dmabuf_client.hpp"
 #include "presentation_time_client.hpp"
+#include "linux_drm_syncobj_client.hpp"
 
 #include <wl/display.hpp>
 #include <wl/registry.hpp>
@@ -61,7 +62,10 @@ extern "C" {
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 
+#include <xf86drm.h>
+
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <poll.h>
@@ -113,6 +117,9 @@ using xdg_decoration_unstable_v1::client::zxdg_toplevel_decoration_v1_traits;
 using presentation_time::client::wp_presentation_traits;
 using presentation_time::client::wp_presentation_feedback_traits;
 using linux_dmabuf_v1::client::zwp_linux_dmabuf_feedback_v1_traits;
+using linux_drm_syncobj_v1::client::wp_linux_drm_syncobj_manager_v1_traits;
+using linux_drm_syncobj_v1::client::wp_linux_drm_syncobj_surface_v1_traits;
+using linux_drm_syncobj_v1::client::wp_linux_drm_syncobj_timeline_v1_traits;
 
 // Logging gated by WESTEROS_GL_DEBUG (integer level), matching the DRM
 // provider's convention so both backends share one debug switch.
@@ -198,6 +205,7 @@ struct WstGLCtxImpl {
   BoundGlobal subcompositor;  // wl_subcompositor (Tier 1 video subsurface)
   BoundGlobal decoration;
   BoundGlobal presentation;  // wp_presentation (optional)
+  BoundGlobal drmSyncobj;    // wp_linux_drm_syncobj_manager_v1 (explicit sync, optional)
 
   // The parent's EGLDisplay, resolved lazily by the eglGetDisplay interposer.
   EGLDisplay eglDisplay = EGL_NO_DISPLAY;
@@ -231,6 +239,14 @@ struct WstGLCtxImpl {
   // guarded by bridgeMutex.
   std::map<void*, wl_proxy*> bridgeCache;
   std::mutex bridgeMutex;
+
+  // Explicit sync (plan 3.9): a render node and two drm syncobj timelines
+  // (acquire = client writes done, release = parent read done), created lazily
+  // when wp_linux_drm_syncobj_manager_v1 is present. Render-thread only.
+  int drmFd = -1;
+  uint32_t acquireSyncobj = 0;
+  uint32_t releaseSyncobj = 0;
+  uint64_t syncPoint = 0;
 
   // Dispatch thread servicing `queue`.
   std::thread dispatchThread;
@@ -339,6 +355,11 @@ struct NativeWindow {
   wl_proxy* videoSurface = nullptr;     // wl_surface for the video plane
   wl_proxy* videoSubsurface = nullptr;  // wl_subsurface, child of `surface`
   wl_proxy* videoViewport = nullptr;    // wp_viewport (scales to the rect)
+
+  // Explicit sync objects bound to the toplevel surface (plan 3.9).
+  wl_proxy* syncobjSurface = nullptr;   // wp_linux_drm_syncobj_surface_v1
+  wl_proxy* acquireTimeline = nullptr;  // wp_linux_drm_syncobj_timeline_v1
+  wl_proxy* releaseTimeline = nullptr;
 };
 
 constexpr uint32_t kDecoModeServerSide = 2;  // zxdg_toplevel_decoration_v1.mode
@@ -438,8 +459,15 @@ void teardownWindowProxies(NativeWindow* w) {
       p = nullptr;
     }
   };
-  // Video plane (Tier 1) first: the subsurface and viewport are children of the
-  // toplevel surface, destroyed before it.
+  // Video plane (Tier 1) first: the syncobj objects and viewport reference the
+  // video surface, and the subsurface is a child of the toplevel, so all go
+  // before their surfaces.
+  if (w->syncobjSurface)
+    wl_proxy_destroy(std::exchange(w->syncobjSurface, nullptr));
+  if (w->acquireTimeline)
+    wl_proxy_destroy(std::exchange(w->acquireTimeline, nullptr));
+  if (w->releaseTimeline)
+    wl_proxy_destroy(std::exchange(w->releaseTimeline, nullptr));
   if (w->videoViewport)
     wl_proxy_destroy(std::exchange(w->videoViewport, nullptr));
   destroy(w->videoSubsurface, wl_subsurface_traits::Op::Destroy);
@@ -838,6 +866,80 @@ wl_proxy* bridgeCreateParentBuffer(WstGLCtxImpl* c, uint32_t format,
   return buffer;
 }
 
+// ── Explicit sync (plan 3.9) ─────────────────────────────────────────────────
+// Applied to the Tier 1 video subsurface: we own that surface and every commit
+// carries a dmabuf, so it can require acquire/release points without clashing
+// with Mesa's own explicit-sync handling of the composite toplevel.
+
+bool explicitSyncEnabled(WstGLCtxImpl* c) {
+  if (!c->drmSyncobj.proxy)
+    return false;
+  const char* e = getenv("WSTGL_EXPLICIT_SYNC");
+  return !e || strcmp(e, "0") != 0;  // default on when the manager is present
+}
+
+// Lazily open a render node, create the acquire/release syncobj timelines, and
+// bind a syncobj surface to `target`. Returns false (implicit fallback) on any
+// failure. Render-thread only.
+bool ensureExplicitSync(WstGLCtxImpl* c, NativeWindow* w, wl_proxy* target) {
+  if (w->syncobjSurface)
+    return true;
+  if (c->drmFd < 0) {
+    c->drmFd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    if (c->drmFd < 0)
+      return false;
+    if (drmSyncobjCreate(c->drmFd, 0, &c->acquireSyncobj) != 0 ||
+        drmSyncobjCreate(c->drmFd, 0, &c->releaseSyncobj) != 0) {
+      close(c->drmFd);
+      c->drmFd = -1;
+      return false;
+    }
+  }
+  const uint32_t mv = wl_proxy_get_version(c->drmSyncobj.proxy);
+  auto importTimeline = [&](uint32_t handle) -> wl_proxy* {
+    int fd = -1;
+    if (drmSyncobjHandleToFD(c->drmFd, handle, &fd) != 0 || fd < 0)
+      return nullptr;
+    wl_proxy* tl = wl_proxy_marshal_flags(
+        c->drmSyncobj.proxy,
+        wp_linux_drm_syncobj_manager_v1_traits::Op::ImportTimeline,
+        &wp_linux_drm_syncobj_timeline_v1_traits::wl_iface(), mv, 0, nullptr, fd);
+    close(fd);
+    return tl;
+  };
+  w->acquireTimeline = importTimeline(c->acquireSyncobj);
+  w->releaseTimeline = importTimeline(c->releaseSyncobj);
+  w->syncobjSurface = wl_proxy_marshal_flags(
+      c->drmSyncobj.proxy,
+      wp_linux_drm_syncobj_manager_v1_traits::Op::GetSurface,
+      &wp_linux_drm_syncobj_surface_v1_traits::wl_iface(), mv, 0, nullptr, target);
+  const bool ok = w->acquireTimeline && w->releaseTimeline && w->syncobjSurface;
+  if (ok)
+    WGL_LOG(1, "explicit sync engaged on the video surface (drm-syncobj-v1)");
+  return ok;
+}
+
+// Set the acquire and release points for the commit about to happen. The acquire
+// point is signaled now (the buffer is ready; a real GPU client's dmabuf fence
+// would be imported here instead); the parent signals the release point when it
+// finishes reading. Render thread; call between attach and commit.
+void applyExplicitSync(WstGLCtxImpl* c, NativeWindow* w) {
+  const uint64_t point = ++c->syncPoint;
+  uint64_t p = point;
+  drmSyncobjTimelineSignal(c->drmFd, &c->acquireSyncobj, &p, 1);
+  const uint32_t sv = wl_proxy_get_version(w->syncobjSurface);
+  wl_proxy_marshal_flags(
+      w->syncobjSurface,
+      wp_linux_drm_syncobj_surface_v1_traits::Op::SetAcquirePoint, nullptr, sv, 0,
+      w->acquireTimeline, static_cast<uint32_t>(point >> 32),
+      static_cast<uint32_t>(point & 0xffffffff));
+  wl_proxy_marshal_flags(
+      w->syncobjSurface,
+      wp_linux_drm_syncobj_surface_v1_traits::Op::SetReleasePoint, nullptr, sv, 0,
+      w->releaseTimeline, static_cast<uint32_t>(point >> 32),
+      static_cast<uint32_t>(point & 0xffffffff));
+}
+
 // ── Dispatch thread ─────────────────────────────────────────────────────────
 // Standard multi-thread read cycle on the private queue: drain what is already
 // queued, arm a read, poll (the parent fd plus the shutdown eventfd), then read
@@ -992,7 +1094,9 @@ void onGlobal(WstGLCtxImpl* c,
     if (c->presentation.proxy)
       wl_proxy_add_listener(c->presentation.proxy,
                             (void (**)(void))kPresentationListener, c);
-  }
+  } else if (iface == wp_linux_drm_syncobj_manager_v1_traits::interface_name)
+    c->drmSyncobj = bindGlobal<wp_linux_drm_syncobj_manager_v1_traits>(
+        reg, name, version, WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_INTERFACE_VERSION);
   // Unknown globals are ignored.
 }
 
@@ -1168,6 +1272,16 @@ void WstGLTerm(WstGLCtx* ctx) {
     c->window = nullptr;
   }
 
+  // Explicit-sync render node + syncobjs.
+  if (c->drmFd >= 0) {
+    if (c->acquireSyncobj)
+      drmSyncobjDestroy(c->drmFd, c->acquireSyncobj);
+    if (c->releaseSyncobj)
+      drmSyncobjDestroy(c->drmFd, c->releaseSyncobj);
+    close(c->drmFd);
+    c->drmFd = -1;
+  }
+
   for (auto& [key, buf] : c->bridgeCache)
     if (buf)
       wl_proxy_destroy(buf);
@@ -1185,6 +1299,7 @@ void WstGLTerm(WstGLCtx* ctx) {
   destroyProxy(c->subcompositor);
   destroyProxy(c->decoration);
   destroyProxy(c->presentation);
+  destroyProxy(c->drmSyncobj);
 
   wl_display_flush(c->display.Get());  // push destructor requests to the parent
   c->registry.Reset();  // before disconnect: touches display internals
@@ -1551,6 +1666,11 @@ bool WstGLSetVideoSurface(WstGLCtx* ctx, void* key, int x, int y, int width,
                          vv, 0, buf, 0, 0);
   wl_proxy_marshal_flags(w->videoSurface, wl_surface_traits::Op::Damage, nullptr,
                          vv, 0, 0, 0, width, height);
+  // Explicit sync (plan 3.9): with a syncobj manager present, gate this dmabuf
+  // commit on acquire/release points; otherwise implicit dmabuf reservations
+  // order it (no behavior change).
+  if (explicitSyncEnabled(c) && ensureExplicitSync(c, w, w->videoSurface))
+    applyExplicitSync(c, w);
   wl_proxy_marshal_flags(w->videoSurface, wl_surface_traits::Op::Commit, nullptr,
                          vv, 0);
   wl_display_flush(c->display.Get());
