@@ -145,18 +145,5 @@ else
     install      : true)
 endif
 
-# T-U04: WstGL API-surface contract (symbol completeness + pixmap not-supported
-# tolerance). Needs no compositor; runs under `meson test`.
-api_surface_test = executable('wstgl-api-surface-test',
-  'test-api-surface.cpp',
-  include_directories : include_directories('..'),
-  link_with    : westeros_gl,
-  install      : false)
-test('api-surface', api_surface_test)
-
-# T-U13: SceneClassifier predicate + hysteresis. Pure logic, no compositor.
-scene_classifier_test = executable('wstgl-scene-classifier-test',
-  'test-scene-classifier.cpp',
-  include_directories : include_directories('.'),
-  install      : false)
-test('scene-classifier', scene_classifier_test)
+# Test suite (unit + self-contained mock + live compositor-driven).
+subdir('tests')

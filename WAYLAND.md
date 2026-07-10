@@ -177,19 +177,32 @@ then connect with `WAYLAND_DISPLAY=westeros-0`.
 
 ## Testing & verification
 
-Unit tests run under `meson test`:
+`meson test` runs the suite in `wayland/tests/`. It stays green headless: the
+compositor-driven tests return 77 (meson "skip") when they cannot connect, so CI
+sees them skipped and a desktop runs them for real.
+
+Default group (no host compositor needed):
 
 - **api-surface** — the provider exports exactly the `WstGL*` symbols the
   renderer references; the pixmap path reports unsupported without crashing.
 - **scene-classifier** — the Tier 2 predicate and promotion/demotion hysteresis.
+- **parent-eof** — forks a minimal mock compositor and kills it, confirming the
+  provider reports `PARENT_EOF` (the exit-code contract), with no desktop session.
 
-The graphics paths are verified against a live host compositor (see the commit
-history): 60 GL frames rendered into the nested toplevel; frame pacing capped at
-the measured refresh with per-frame presentation latency; the FormatTable seeded
-as a real parent∩EGL intersection; the renderer module advertising it to clients;
-Tier 2 passthrough and Tier 1 hole-punch each verified with a synthetic GBM
-dmabuf presented to light; a 40-cycle soak holding the descriptor count flat; and
-parent-death detected as `PARENT_EOF` against a minimal mock compositor.
+Live group (`--suite live`; skips without a host):
+
+- **connection** — map and tear down an `xdg_toplevel`.
+- **egl-render** — render frames through the interposers; pacing caps the rate.
+- **format-table** — the FormatTable is a real parent∩EGL intersection.
+- **tier2-passthrough** — a synthetic GBM dmabuf is attached directly and
+  presented.
+- **tier1-holepunch** — a synthetic video dmabuf below an alpha-0 composite hole,
+  with explicit sync when the host offers it, presents cleanly.
+- **soak** — 40 full-lifecycle cycles hold the descriptor count flat.
+
+No stock client both maps on Westeros and produces a dmabuf, so the Tier 1/2
+tests exercise the mechanisms directly with a synthetic dmabuf rather than a live
+nested client (see the limitation above).
 
 ### Known limitation (why some paths are verified synthetically)
 
@@ -214,8 +227,9 @@ upstream, out of scope here).
 | `wayland/westeros-gl-wayland.cpp` | provider: connection, xdg lifecycle, EGL shadows, pacing, FormatTable, BufferBridge, tiers |
 | `wayland/wstgl-wayland.h` | Wayland-backend C extension API (D3) |
 | `wayland/westeros-render-wcs.cpp` | renderer module: seeding + SceneClassifier wiring (D2) |
-| `wayland/scene_classifier.hpp` | pure Tier decision logic (+ `test-scene-classifier.cpp`) |
+| `wayland/scene_classifier.hpp` | pure Tier decision logic |
 | `wayland/westeros-desktop.cpp` | runner (D4) |
+| `wayland/tests/` | test suite (unit, mock-based, live) + `harness.hpp` |
 | `wayland/meson.build` | wcs generation + all Wayland targets |
 | `tools/verify-upstream-refs.sh` | grounding-reference gate against the pinned Westeros |
 
