@@ -237,7 +237,9 @@ struct WstGLCtxImpl {
   std::mutex feedbackMutex;
   std::vector<WstGLDmabufFormat> formatTable;
   std::vector<std::vector<uint64_t>> formatTableMods;  // backing for modifier lists
-  std::once_flag formatTableOnce;
+  // Rebuilt on first query and whenever feedback changes (per-surface feedback,
+  // hotplug re-issue). Set from the dispatch thread; consumed on the query path.
+  std::atomic<bool> formatTableDirty{true};
 
   // BufferBridge (plan 3.5): client dmabuf key -> cached parent wl_buffer.
   // Written from the render thread (bridge) and dispatch thread (release);
@@ -316,6 +318,7 @@ struct NativeWindow {
   int width = 0;
   int height = 0;
   bool resizable = false;  // WSTGL_RESIZABLE: honor parent configure sizes
+  wl_proxy* surfaceFeedback = nullptr;  // per-surface dmabuf feedback (scanout)
 
   // First-configure handshake: WstGLCreateNativeWindow (render thread) waits;
   // the xdg_surface.configure listener (dispatch thread) acks and signals.
@@ -480,6 +483,8 @@ void teardownWindowProxies(NativeWindow* w) {
   destroy(w->videoSurface, wl_surface_traits::Op::Destroy);
   w->videoState = NativeWindow::VideoState::Free;
 
+  if (w->surfaceFeedback)
+    wl_proxy_destroy(std::exchange(w->surfaceFeedback, nullptr));
   destroy(w->decoration, zxdg_toplevel_decoration_v1_traits::Op::Destroy);
   destroy(w->xdgToplevel, xdg_toplevel_traits::Op::Destroy);
   destroy(w->xdgSurface, xdg_surface_traits::Op::Destroy);
@@ -715,6 +720,9 @@ void onDmabufTrancheDone(void* data, wl_proxy*) {
   auto* c = static_cast<WstGLCtxImpl*>(data);
   std::lock_guard<std::mutex> lk(c->feedbackMutex);
   const bool scan = (c->feedback.curFlags & kTrancheScanout) != 0;
+  WGL_LOG(2, "dmabuf tranche done: %zu pairs, flags %u%s",
+          c->feedback.curTranche.size(), c->feedback.curFlags,
+          scan ? " (SCANOUT)" : "");
   for (const auto& [fmt, mod] : c->feedback.curTranche) {
     c->feedback.all[fmt].insert(mod);
     if (scan)
@@ -725,8 +733,13 @@ void onDmabufTrancheDone(void* data, wl_proxy*) {
 }
 void onDmabufFeedbackDone(void* data, wl_proxy*) {
   auto* c = static_cast<WstGLCtxImpl*>(data);
-  std::lock_guard<std::mutex> lk(c->feedbackMutex);
-  c->feedback.done = true;
+  {
+    std::lock_guard<std::mutex> lk(c->feedbackMutex);
+    c->feedback.done = true;
+  }
+  // A new feedback set (default or per-surface) may change scanout eligibility;
+  // rebuild the FormatTable on the next query.
+  c->formatTableDirty.store(true, std::memory_order_release);
 }
 const GenericFn kDmabufFeedbackListener[] = {
     reinterpret_cast<GenericFn>(onDmabufFeedbackDone),        // done = 0
@@ -774,6 +787,8 @@ void computeFormatTable(WstGLCtxImpl* c) {
   queryFormats(dpy, nFormats, formats.data(), &nFormats);
 
   std::lock_guard<std::mutex> lk(c->feedbackMutex);
+  c->formatTable.clear();       // rebuild from scratch (feedback may have changed)
+  c->formatTableMods.clear();
   c->formatTable.reserve(formats.size());
   c->formatTableMods.reserve(formats.size());  // stable backing (no realloc)
   for (const EGLint fmt : formats) {
@@ -1515,6 +1530,21 @@ void* WstGLCreateNativeWindow(WstGLCtx* ctx, int /*x*/, int /*y*/, int width,
     std::lock_guard<std::mutex> g(g_ctxLock);
     c->window = w;  // single toplevel (N1)
   }
+
+  // Ask the parent for per-surface dmabuf feedback: for a scanout-candidate
+  // toplevel it returns a scanout-flagged tranche, upgrading the FormatTable's
+  // scanout eligibility beyond the default feedback. The events arrive on the
+  // dispatch thread and mark the FormatTable dirty for the next query.
+  if (c->dmabuf.proxy && c->dmabuf.version >= 4) {
+    w->surfaceFeedback = wl_proxy_marshal_flags(
+        c->dmabuf.proxy, zwp_linux_dmabuf_v1_traits::Op::GetSurfaceFeedback,
+        &zwp_linux_dmabuf_feedback_v1_traits::wl_iface(),
+        wl_proxy_get_version(c->dmabuf.proxy), 0, nullptr, w->surface);
+    if (w->surfaceFeedback)
+      wl_proxy_add_listener(w->surfaceFeedback,
+                            (void (**)(void))kDmabufFeedbackListener, c);
+  }
+
   // Configured, not yet visibly mapped: the toplevel maps once the renderer
   // attaches its first buffer (via the EGL swap path, added later).
   WGL_LOG(1, "native window configured %dx%d, wl_egl_window %p", width, height,
@@ -1602,7 +1632,8 @@ int WstGLGetDmabufFormats(WstGLCtx* ctx, const WstGLDmabufFormat** formats) {
   WstGLCtxImpl* c = resolveCtx(ctx);
   if (!c)
     return 0;
-  std::call_once(c->formatTableOnce, [c] { computeFormatTable(c); });
+  if (c->formatTableDirty.exchange(false, std::memory_order_acquire))
+    computeFormatTable(c);
   if (formats)
     *formats = c->formatTable.data();
   return static_cast<int>(c->formatTable.size());
