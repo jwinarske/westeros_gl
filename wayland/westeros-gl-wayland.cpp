@@ -64,9 +64,14 @@ extern "C" {
 
 #include <xf86drm.h>
 
+extern "C" {
+#include <linux/dma-buf.h>
+}
+
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <poll.h>
 #include <unistd.h>
@@ -356,10 +361,11 @@ struct NativeWindow {
   wl_proxy* videoSubsurface = nullptr;  // wl_subsurface, child of `surface`
   wl_proxy* videoViewport = nullptr;    // wp_viewport (scales to the rect)
 
-  // Explicit sync objects bound to the toplevel surface (plan 3.9).
+  // Explicit sync objects bound to the video surface (plan 3.9).
   wl_proxy* syncobjSurface = nullptr;   // wp_linux_drm_syncobj_surface_v1
   wl_proxy* acquireTimeline = nullptr;  // wp_linux_drm_syncobj_timeline_v1
   wl_proxy* releaseTimeline = nullptr;
+  uint64_t lastReleasePoint = 0;        // parent read fence of the previous frame
 };
 
 constexpr uint32_t kDecoModeServerSide = 2;  // zxdg_toplevel_decoration_v1.mode
@@ -919,14 +925,82 @@ bool ensureExplicitSync(WstGLCtxImpl* c, NativeWindow* w, wl_proxy* target) {
   return ok;
 }
 
-// Set the acquire and release points for the commit about to happen. The acquire
-// point is signaled now (the buffer is ready; a real GPU client's dmabuf fence
-// would be imported here instead); the parent signals the release point when it
-// finishes reading. Render thread; call between attach and commit.
-void applyExplicitSync(WstGLCtxImpl* c, NativeWindow* w) {
+// Export the dmabuf's implicit fence as a sync_file (the fences a `syncFlags`
+// access must wait for), or -1 if the buffer carries none.
+int exportDmabufFence(int dmabufFd, uint32_t syncFlags) {
+  dma_buf_export_sync_file req{};
+  req.flags = syncFlags;
+  req.fd = -1;
+  if (ioctl(dmabufFd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &req) != 0)
+    return -1;
+  return req.fd;
+}
+
+// Insert a sync_file into the dmabuf as an implicit `syncFlags` fence.
+void importDmabufFence(int dmabufFd, uint32_t syncFlags, int syncFileFd) {
+  dma_buf_import_sync_file req{};
+  req.flags = syncFlags;
+  req.fd = syncFileFd;
+  ioctl(dmabufFd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &req);
+}
+
+// Materialize a sync_file at `handle`'s timeline `point` (via a scratch binary
+// syncobj), or set the point from one.
+bool timelinePointFromSyncFile(WstGLCtxImpl* c, uint32_t handle, uint64_t point,
+                               int syncFile) {
+  uint32_t tmp = 0;
+  if (drmSyncobjCreate(c->drmFd, 0, &tmp) != 0)
+    return false;
+  const bool ok = drmSyncobjImportSyncFile(c->drmFd, tmp, syncFile) == 0 &&
+                  drmSyncobjTransfer(c->drmFd, handle, point, tmp, 0, 0) == 0;
+  drmSyncobjDestroy(c->drmFd, tmp);
+  return ok;
+}
+int syncFileFromTimelinePoint(WstGLCtxImpl* c, uint32_t handle, uint64_t point) {
+  uint32_t tmp = 0;
+  if (drmSyncobjCreate(c->drmFd, 0, &tmp) != 0)
+    return -1;
+  int sf = -1;
+  if (drmSyncobjTransfer(c->drmFd, tmp, 0, handle, point, 0) != 0 ||
+      drmSyncobjExportSyncFile(c->drmFd, tmp, &sf) != 0)
+    sf = -1;
+  drmSyncobjDestroy(c->drmFd, tmp);
+  return sf;
+}
+
+// Bridge implicit sync to the parent's explicit sync for one video frame
+// (plan 3.9). Acquire: import the client dmabuf's write fence so the parent
+// waits for the client's GPU writes before reading (falling back to signaling
+// the point when the buffer carries no fence). Release: chain the parent's read
+// fence from the previous frame back into the buffer so a client rewrite waits
+// for it. Render thread; call between attach and commit.
+void applyExplicitSync(WstGLCtxImpl* c, NativeWindow* w, int dmabufFd) {
+  // Release chaining: import the previous frame's parent-read fence back into
+  // this buffer before it is reused.
+  if (w->lastReleasePoint) {
+    const int sf =
+        syncFileFromTimelinePoint(c, c->releaseSyncobj, w->lastReleasePoint);
+    if (sf >= 0) {
+      importDmabufFence(dmabufFd, DMA_BUF_SYNC_WRITE, sf);
+      close(sf);
+    }
+  }
+
   const uint64_t point = ++c->syncPoint;
-  uint64_t p = point;
-  drmSyncobjTimelineSignal(c->drmFd, &c->acquireSyncobj, &p, 1);
+  bool fromFence = false;
+  const int acq = exportDmabufFence(dmabufFd, DMA_BUF_SYNC_READ);
+  if (acq >= 0) {
+    fromFence = timelinePointFromSyncFile(c, c->acquireSyncobj, point, acq);
+    close(acq);
+  }
+  if (!fromFence) {  // no client fence (e.g. a CPU-filled buffer) -> ready now
+    uint64_t p = point;
+    drmSyncobjTimelineSignal(c->drmFd, &c->acquireSyncobj, &p, 1);
+  }
+  WGL_LOG(2, "explicit sync: acquire=%s point=%llu",
+          fromFence ? "dmabuf-fence" : "signaled",
+          static_cast<unsigned long long>(point));
+
   const uint32_t sv = wl_proxy_get_version(w->syncobjSurface);
   wl_proxy_marshal_flags(
       w->syncobjSurface,
@@ -938,6 +1012,7 @@ void applyExplicitSync(WstGLCtxImpl* c, NativeWindow* w) {
       wp_linux_drm_syncobj_surface_v1_traits::Op::SetReleasePoint, nullptr, sv, 0,
       w->releaseTimeline, static_cast<uint32_t>(point >> 32),
       static_cast<uint32_t>(point & 0xffffffff));
+  w->lastReleasePoint = point;
 }
 
 // ── Dispatch thread ─────────────────────────────────────────────────────────
@@ -1670,7 +1745,7 @@ bool WstGLSetVideoSurface(WstGLCtx* ctx, void* key, int x, int y, int width,
   // commit on acquire/release points; otherwise implicit dmabuf reservations
   // order it (no behavior change).
   if (explicitSyncEnabled(c) && ensureExplicitSync(c, w, w->videoSurface))
-    applyExplicitSync(c, w);
+    applyExplicitSync(c, w, fds[0]);
   wl_proxy_marshal_flags(w->videoSurface, wl_surface_traits::Op::Commit, nullptr,
                          vv, 0);
   wl_display_flush(c->display.Get());
