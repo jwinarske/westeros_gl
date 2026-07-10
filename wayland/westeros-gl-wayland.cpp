@@ -94,10 +94,12 @@ namespace {
 // wcs emits each protocol's traits into its own <protocol>::client namespace;
 // pull in the interface traits this provider binds. The *_INTERFACE_VERSION
 // macros are plain #defines and need no using-declaration.
+using wayland::client::wl_buffer_traits;
 using wayland::client::wl_callback_traits;
 using wayland::client::wl_compositor_traits;
 using wayland::client::wl_seat_traits;
 using wayland::client::wl_surface_traits;
+using linux_dmabuf_v1::client::zwp_linux_buffer_params_v1_traits;
 using xdg_shell::client::xdg_surface_traits;
 using xdg_shell::client::xdg_toplevel_traits;
 using xdg_shell::client::xdg_wm_base_traits;
@@ -146,6 +148,7 @@ struct BoundGlobal {
 // without a lock. Latency is commit -> turn-to-light on the presentation clock.
 struct PaceStats {
   std::atomic<uint64_t> frames{0};        // eglSwapBuffers calls (composite frames)
+  std::atomic<uint64_t> tier2{0};         // frames served by direct dmabuf attach
   std::atomic<uint64_t> paceWaits{0};     // swaps that had to wait for a callback
   std::atomic<uint64_t> paceTimeouts{0};  // waits that hit the occlusion timeout
   std::atomic<uint64_t> presented{0};     // frames the parent turned to light
@@ -212,6 +215,12 @@ struct WstGLCtxImpl {
   std::vector<WstGLDmabufFormat> formatTable;
   std::vector<std::vector<uint64_t>> formatTableMods;  // backing for modifier lists
   std::once_flag formatTableOnce;
+
+  // BufferBridge (plan 3.5): client dmabuf key -> cached parent wl_buffer.
+  // Written from the render thread (bridge) and dispatch thread (release);
+  // guarded by bridgeMutex.
+  std::map<void*, wl_proxy*> bridgeCache;
+  std::mutex bridgeMutex;
 
   // Dispatch thread servicing `queue`.
   std::thread dispatchThread;
@@ -285,6 +294,13 @@ struct NativeWindow {
   };
   static constexpr size_t kMaxFeedback = 8;
   std::array<FeedbackSlot, kMaxFeedback> feedback{};
+
+  // Tier 2 passthrough: the parent wl_buffer to attach on the next swap (set by
+  // WstGLPassthroughDmabuf, consumed by eglSwapBuffers -- both on the render
+  // thread) and its on-screen size.
+  wl_proxy* pendingPassthrough = nullptr;
+  int passW = 0;
+  int passH = 0;
 };
 
 constexpr uint32_t kDecoModeServerSide = 2;  // zxdg_toplevel_decoration_v1.mode
@@ -523,11 +539,13 @@ int formatStatsJson(WstGLCtxImpl* c, char* buf, int bufLen) {
   char tmp[512];
   const int n = snprintf(
       tmp, sizeof tmp,
-      "{\"frames\":%" PRIu64 ",\"pace_waits\":%" PRIu64 ",\"pace_timeouts\":%"
-      PRIu64 ",\"presented\":%" PRIu64 ",\"discarded\":%" PRIu64
+      "{\"frames\":%" PRIu64 ",\"tier2\":%" PRIu64 ",\"pace_waits\":%" PRIu64
+      ",\"pace_timeouts\":%" PRIu64 ",\"presented\":%" PRIu64
+      ",\"discarded\":%" PRIu64
       ",\"latency_ms\":{\"mean\":%.3f,\"last\":%.3f,\"max\":%.3f}"
       ",\"refresh_hz\":%.2f}",
       s.frames.load(std::memory_order_relaxed),
+      s.tier2.load(std::memory_order_relaxed),
       s.paceWaits.load(std::memory_order_relaxed),
       s.paceTimeouts.load(std::memory_order_relaxed), presented,
       s.discarded.load(std::memory_order_relaxed), meanMs, lastMs, maxMs, hz);
@@ -724,6 +742,56 @@ void computeFormatTable(WstGLCtxImpl* c) {
   }
   WGL_LOG(1, "FormatTable seeded: %zu formats (parent main_device %" PRIu64 ")",
           c->formatTable.size(), c->feedback.mainDevice);
+}
+
+// ── BufferBridge + Tier 2 passthrough (plan 3.5/3.6) ─────────────────────────
+
+// wl_buffer.release for a bridged parent buffer. Release chaining (signaling the
+// originating client buffer) is exposed to the renderer module later; for now
+// the parent's release just means the buffer is free to reattach.
+void onBridgedBufferRelease(void* /*data*/, wl_proxy* /*buffer*/) {}
+const GenericFn kBridgedBufferListener[] = {
+    reinterpret_cast<GenericFn>(onBridgedBufferRelease)};
+
+// Build a parent wl_buffer from a client dmabuf's planes via
+// zwp_linux_buffer_params_v1. Plane fds are dup'd and closed after the buffer is
+// created and the requests are flushed (the parent holds its own refs).
+wl_proxy* bridgeCreateParentBuffer(WstGLCtxImpl* c, uint32_t format,
+                                   uint64_t modifier, int width, int height,
+                                   int planeCount, const int* fds,
+                                   const uint32_t* offsets,
+                                   const uint32_t* strides) {
+  wl_proxy* params = wl_proxy_marshal_flags(
+      c->dmabuf.proxy, zwp_linux_dmabuf_v1_traits::Op::CreateParams,
+      &zwp_linux_buffer_params_v1_traits::wl_iface(),
+      wl_proxy_get_version(c->dmabuf.proxy), 0, nullptr);
+  if (!params)
+    return nullptr;
+
+  const int n = planeCount > 4 ? 4 : planeCount;
+  int dups[4] = {-1, -1, -1, -1};
+  const uint32_t modHi = static_cast<uint32_t>(modifier >> 32);
+  const uint32_t modLo = static_cast<uint32_t>(modifier & 0xffffffffu);
+  const uint32_t pver = wl_proxy_get_version(params);
+  for (int i = 0; i < n; ++i) {
+    dups[i] = dup(fds[i]);
+    wl_proxy_marshal_flags(params, zwp_linux_buffer_params_v1_traits::Op::Add,
+                           nullptr, pver, 0, dups[i], static_cast<uint32_t>(i),
+                           offsets[i], strides[i], modHi, modLo);
+  }
+  wl_proxy* buffer = wl_proxy_marshal_flags(
+      params, zwp_linux_buffer_params_v1_traits::Op::CreateImmed,
+      &wl_buffer_traits::wl_iface(), pver, 0, nullptr, width, height, format,
+      0u);
+  wl_display_flush(c->display.Get());  // send the add fds before closing dups
+  for (int i = 0; i < n; ++i)
+    if (dups[i] >= 0)
+      close(dups[i]);
+  wl_proxy_marshal_flags(params, zwp_linux_buffer_params_v1_traits::Op::Destroy,
+                         nullptr, pver, WL_MARSHAL_FLAG_DESTROY);
+  if (buffer)
+    wl_proxy_add_listener(buffer, (void (**)(void))kBridgedBufferListener, c);
+  return buffer;
 }
 
 // ── Dispatch thread ─────────────────────────────────────────────────────────
@@ -1041,6 +1109,11 @@ void WstGLTerm(WstGLCtx* ctx) {
     c->window = nullptr;
   }
 
+  for (auto& [key, buf] : c->bridgeCache)
+    if (buf)
+      wl_proxy_destroy(buf);
+  c->bridgeCache.clear();
+
   if (c->dmabufFeedback) {
     wl_proxy_destroy(c->dmabufFeedback);
     c->dmabufFeedback = nullptr;
@@ -1276,6 +1349,55 @@ uint64_t WstGLGetDmabufMainDevice(WstGLCtx* ctx) {
   return c->feedback.mainDevice;
 }
 
+bool WstGLPassthroughDmabuf(WstGLCtx* ctx, void* key, uint32_t format,
+                            uint64_t modifier, int width, int height,
+                            int planeCount, const int* fds,
+                            const uint32_t* offsets, const uint32_t* strides) {
+  WstGLCtxImpl* c = resolveCtx(ctx);
+  if (!c || !c->dmabuf.proxy || planeCount <= 0)
+    return false;
+  NativeWindow* win = nullptr;
+  {
+    std::lock_guard<std::mutex> g(g_ctxLock);
+    win = c->window;
+  }
+  if (!win)
+    return false;
+
+  wl_proxy* buf = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(c->bridgeMutex);
+    const auto it = c->bridgeCache.find(key);
+    if (it != c->bridgeCache.end()) {
+      buf = it->second;  // reuse the cached parent buffer for this client buffer
+    } else {
+      buf = bridgeCreateParentBuffer(c, format, modifier, width, height,
+                                     planeCount, fds, offsets, strides);
+      if (buf)
+        c->bridgeCache[key] = buf;
+    }
+  }
+  if (!buf)
+    return false;
+  win->pendingPassthrough = buf;
+  win->passW = width;
+  win->passH = height;
+  return true;
+}
+
+void WstGLReleaseBridgedBuffer(WstGLCtx* ctx, void* key) {
+  WstGLCtxImpl* c = resolveCtx(ctx);
+  if (!c)
+    return;
+  std::lock_guard<std::mutex> lk(c->bridgeMutex);
+  const auto it = c->bridgeCache.find(key);
+  if (it != c->bridgeCache.end()) {
+    if (it->second)
+      wl_proxy_destroy(it->second);
+    c->bridgeCache.erase(it);
+  }
+}
+
 // ==========================================================================
 // EGL interposers (§3.2). Real symbols resolved via RTLD_NEXT; the renderer
 // links -lwesteros_gl before -lEGL so these shadow the real entry points.
@@ -1332,6 +1454,8 @@ EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     return real(dpy, surface);  // nothing to pace against yet
   }
 
+  wl_proxy* passthrough = nullptr;
+  int passW = 0, passH = 0;
   {
     std::unique_lock<std::mutex> lk(w->paceMutex);
     // Pace on the previous commit's frame callback; on occlusion the callback
@@ -1344,12 +1468,33 @@ EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         c->stats.paceTimeouts.fetch_add(1, std::memory_order_relaxed);
     }
     w->frameReady = false;
-    // Arm the frame callback and (if bound) presentation feedback BEFORE Mesa
-    // commits, so both ride the same commit.
+    // Arm the frame callback and (if bound) presentation feedback BEFORE the
+    // commit, so both ride the same commit whether we composite or pass through.
     armFrameCallbackLocked(w);
     const uint64_t commitNs =
         nowNs(c->presentationClock.load(std::memory_order_relaxed));
     armPresentationFeedbackLocked(w, c, commitNs);
+    passthrough = w->pendingPassthrough;
+    w->pendingPassthrough = nullptr;
+    passW = w->passW;
+    passH = w->passH;
+  }
+
+  // Tier 2: attach the client dmabuf straight to the toplevel and skip the GL
+  // composite. Mesa's swapchain is left untouched; the next Tier 0 frame's real
+  // swap re-attaches its own buffer and resumes normally.
+  if (passthrough) {
+    const uint32_t sver = wl_proxy_get_version(w->surface);
+    wl_proxy_marshal_flags(w->surface, wl_surface_traits::Op::Attach, nullptr,
+                           sver, 0, passthrough, 0, 0);
+    wl_proxy_marshal_flags(w->surface, wl_surface_traits::Op::Damage, nullptr,
+                           sver, 0, 0, 0, passW, passH);
+    wl_proxy_marshal_flags(w->surface, wl_surface_traits::Op::Commit, nullptr,
+                           sver, 0);
+    wl_display_flush(c->display.Get());
+    c->stats.frames.fetch_add(1, std::memory_order_relaxed);
+    c->stats.tier2.fetch_add(1, std::memory_order_relaxed);
+    return EGL_TRUE;
   }
 
   const EGLBoolean ok = real(dpy, surface);

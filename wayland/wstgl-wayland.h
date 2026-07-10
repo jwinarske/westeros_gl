@@ -52,6 +52,21 @@ int WstGLGetDmabufFormats(WstGLCtx* ctx, const WstGLDmabufFormat** formats);
 // parent reported none (e.g. no linux-dmabuf v4 feedback).
 uint64_t WstGLGetDmabufMainDevice(WstGLCtx* ctx);
 
+// --- Tier 2 passthrough (plan.md 3.5/3.6) -----------------------------------
+// Bridge a client dmabuf to a parent wl_buffer (BufferBridge, cached by `key`)
+// and make it the pending passthrough frame: the next eglSwapBuffers attaches it
+// straight to the toplevel and skips the GL composite. The plane fds are dup'd,
+// so the caller keeps ownership of its own fds. Returns true if the buffer was
+// bridged and queued. Call once per frame the classifier promotes to Tier 2.
+bool WstGLPassthroughDmabuf(WstGLCtx* ctx, void* key, uint32_t format,
+                            uint64_t modifier, int width, int height,
+                            int planeCount, const int* fds,
+                            const uint32_t* offsets, const uint32_t* strides);
+
+// Drop a bridged buffer and destroy its parent wl_buffer (client buffer
+// destroyed). Safe to call for an unknown key.
+void WstGLReleaseBridgedBuffer(WstGLCtx* ctx, void* key);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
