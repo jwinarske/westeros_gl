@@ -8,10 +8,25 @@
 #
 # Build first with the Wayland provider:
 #   meson setup build -Dprovider=wayland && meson compile -C build
-# Override the build dir with WSTGL_BUILD.
+# Env overrides: WSTGL_BUILD (build dir), WESTEROS_ROOT (westeros checkout,
+# defaults to a sibling of this repo).
 set -u
-GL=/mnt/raid10/workspace-automation/app/westeros_gl
-WST=/mnt/raid10/workspace-automation/app/westeros-2.1.1
+
+# Resolve this script's real directory (following symlinks) -> repo root, so no
+# absolute paths are baked in.
+src="${BASH_SOURCE[0]}"
+while [ -h "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd)"
+  src="$(readlink "$src")"
+  case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+done
+GL="$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd)"
+
+# The westeros checkout: WESTEROS_ROOT if set, else a sibling of this repo.
+WST="${WESTEROS_ROOT:-$GL/../westeros-2.1.1}"
+[ -d "$WST" ] || { echo "westeros checkout not found: $WST (set WESTEROS_ROOT)" >&2; exit 1; }
+WST="$(cd "$WST" && pwd)"   # canonicalize
+
 BUILD="${WSTGL_BUILD:-$GL/build}"
 W="${1:-1280}"
 H="${2:-720}"

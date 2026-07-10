@@ -8,9 +8,24 @@
 #   ./validate-drm.sh                 # selftest on /dev/dri/card1, 240 frames
 #   ./validate-drm.sh /dev/dri/card0  # override the card
 #   ./validate-drm.sh /dev/dri/card1 600
+#
+# Env override: DRMCXX_ROOT (drm-cxx build src dir); defaults to a sibling of
+# this repo.
 set -u
-GL=/mnt/raid10/workspace-automation/app/westeros_gl
-DRMCXX=/mnt/raid10/workspace-automation/app/drm-cxx/builddir/src
+
+# Resolve this script's real directory (following symlinks) -> repo root, so no
+# absolute paths are baked in.
+src="${BASH_SOURCE[0]}"
+while [ -h "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd)"
+  src="$(readlink "$src")"
+  case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+done
+GL="$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd)"
+
+DRMCXX="${DRMCXX_ROOT:-$GL/../drm-cxx/builddir/src}"
+[ -d "$DRMCXX" ] && DRMCXX="$(cd "$DRMCXX" && pwd)"
+
 CARD="${1:-/dev/dri/card1}"
 FRAMES="${2:-240}"
 LOG="$GL/validate-$(basename "$CARD").log"

@@ -5,11 +5,30 @@
 #
 #   ./run-client-on-westeros.sh                 # simple_shell_egl
 #   ./run-client-on-westeros.sh /path/to/client [client args...]
+#
+# Env overrides: WESTEROS_ROOT (westeros checkout), DRMCXX_ROOT (drm-cxx build
+# src dir), WCS_ROOT (wayland-cxx-scanner checkout, for the default client);
+# all default to siblings of this repo.
 set -u
-GL=/mnt/raid10/workspace-automation/app/westeros_gl
-WST=/mnt/raid10/workspace-automation/app/westeros-2.1.1
-DRMCXX=/mnt/raid10/workspace-automation/app/drm-cxx/builddir/src
-CLIENT="${1:-/mnt/raid10/workspace-automation/app/wayland-cxx-scanner/build/examples/simple-shell-egl/simple_shell_egl}"
+
+# Resolve this script's real directory (following symlinks) -> repo root, so no
+# absolute paths are baked in.
+src="${BASH_SOURCE[0]}"
+while [ -h "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd)"
+  src="$(readlink "$src")"
+  case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+done
+GL="$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd)"
+
+WST="${WESTEROS_ROOT:-$GL/../westeros-2.1.1}"
+[ -d "$WST" ] || { echo "westeros checkout not found: $WST (set WESTEROS_ROOT)" >&2; exit 1; }
+WST="$(cd "$WST" && pwd)"
+DRMCXX="${DRMCXX_ROOT:-$GL/../drm-cxx/builddir/src}"
+[ -d "$DRMCXX" ] && DRMCXX="$(cd "$DRMCXX" && pwd)"
+WCS="${WCS_ROOT:-$GL/../wayland-cxx-scanner}"
+
+CLIENT="${1:-$WCS/build/examples/simple-shell-egl/simple_shell_egl}"
 [ $# -gt 0 ] && shift
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
