@@ -118,13 +118,26 @@ int main(int /*argc*/, char** /*argv*/) {
       displayName, width, height, rendererModule);
 
   // The compositor drives its own render thread; idle here until a signal, a
-  // parent close, or the terminated callback.
+  // parent close, the parent connection dropping, or the terminated callback.
   const timespec tick{0, 20 * 1000 * 1000};  // 20 ms
   while (g_running.load())
     nanosleep(&tick, nullptr);
 
+  // Read the shutdown reason before tearing down (it is process-scoped and
+  // survives, but read it here for clarity) and map to the supervisor contract.
+  const WstGLShutdownReason reason = WstGLGetShutdownReason(nullptr);
+
   WstCompositorStop(wctx);
   WstCompositorDestroy(wctx);
-  std::fprintf(stderr, "westeros-desktop: clean exit\n");
-  return 0;
+
+  int code = 0;
+  const char* why = "signal";
+  switch (reason) {
+    case WSTGL_SHUTDOWN_PARENT_EOF:      code = 69; why = "parent connection lost"; break;
+    case WSTGL_SHUTDOWN_PROTOCOL_ERROR:  code = 75; why = "parent protocol error"; break;
+    case WSTGL_SHUTDOWN_XDG_CLOSE:       code = 0;  why = "parent closed the toplevel"; break;
+    default:                             code = 0;  why = "signal"; break;
+  }
+  std::fprintf(stderr, "westeros-desktop: exit %d (%s)\n", code, why);
+  return code;
 }

@@ -253,6 +253,24 @@ std::mutex g_ctxLock;
 std::mutex g_shutdownLock;
 WstGLShutdownCallback g_shutdownCb = nullptr;
 void* g_shutdownData = nullptr;
+std::atomic<int> g_shutdownReason{WSTGL_SHUTDOWN_NONE};
+
+// Record why the session is ending and notify the runner exactly once. Safe to
+// call from the dispatch thread; the callback must not re-enter WstGLTerm.
+void fireShutdown(WstGLShutdownReason reason) {
+  int expected = WSTGL_SHUTDOWN_NONE;
+  if (!g_shutdownReason.compare_exchange_strong(expected, reason))
+    return;  // already firing for an earlier cause
+  WstGLShutdownCallback cb = nullptr;
+  void* cbData = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_shutdownLock);
+    cb = g_shutdownCb;
+    cbData = g_shutdownData;
+  }
+  if (cb)
+    cb(cbData);
+}
 
 // SIGUSR2 stats dump (WSTGL_STATS_SIGUSR2). The handler only sets a flag and
 // nudges the dispatch thread's eventfd (both async-signal-safe); the dispatch
@@ -359,15 +377,7 @@ void onToplevelClose(void* data, wl_proxy*) {
   }
   win->cv.notify_all();
   WGL_LOG(1, "xdg_toplevel.close received");
-  WstGLShutdownCallback cb = nullptr;
-  void* cbData = nullptr;
-  {
-    std::lock_guard<std::mutex> lk(g_shutdownLock);
-    cb = g_shutdownCb;
-    cbData = g_shutdownData;
-  }
-  if (cb)
-    cb(cbData);  // runs on the dispatch thread; must not call WstGLTerm
+  fireShutdown(WSTGL_SHUTDOWN_XDG_CLOSE);
 }
 void onToplevelConfigureBounds(void* /*data*/, wl_proxy*, int32_t /*w*/,
                                int32_t /*h*/) {}
@@ -833,6 +843,9 @@ void dispatchThreadMain(WstGLCtxImpl* c) {
       if (wl_display_dispatch_queue_pending(dpy, c->queue) < 0) {
         WGL_ERR("dispatch_queue_pending failed: %s", strerror(errno));
         c->running.store(false, std::memory_order_release);
+        fireShutdown(wl_display_get_error(dpy) == EPROTO
+                         ? WSTGL_SHUTDOWN_PROTOCOL_ERROR
+                         : WSTGL_SHUTDOWN_PARENT_EOF);
         return;
       }
     }
@@ -881,6 +894,7 @@ void dispatchThreadMain(WstGLCtxImpl* c) {
       WGL_ERR("parent connection closed");
       wl_display_cancel_read(dpy);
       c->running.store(false, std::memory_order_release);
+      fireShutdown(WSTGL_SHUTDOWN_PARENT_EOF);
       return;
     }
 
@@ -888,12 +902,19 @@ void dispatchThreadMain(WstGLCtxImpl* c) {
       if (wl_display_read_events(dpy) < 0) {
         WGL_ERR("read_events failed: %s", strerror(errno));
         c->running.store(false, std::memory_order_release);
+        // EPROTO => the parent raised a protocol error; anything else is EOF.
+        fireShutdown(wl_display_get_error(dpy) == EPROTO
+                         ? WSTGL_SHUTDOWN_PROTOCOL_ERROR
+                         : WSTGL_SHUTDOWN_PARENT_EOF);
         return;
       }
       std::lock_guard<std::mutex> lk(c->dispatchLock);
       if (wl_display_dispatch_queue_pending(dpy, c->queue) < 0) {
         WGL_ERR("dispatch_queue_pending failed: %s", strerror(errno));
         c->running.store(false, std::memory_order_release);
+        fireShutdown(wl_display_get_error(dpy) == EPROTO
+                         ? WSTGL_SHUTDOWN_PROTOCOL_ERROR
+                         : WSTGL_SHUTDOWN_PARENT_EOF);
         return;
       }
     } else {
@@ -1084,6 +1105,7 @@ WstGLCtx* WstGLInit(void) {
   }
 
   // Publish the wake fd and install the SIGUSR2 stats dumper (default on).
+  g_shutdownReason.store(WSTGL_SHUTDOWN_NONE, std::memory_order_release);
   g_wakeFd.store(c->wakeFd, std::memory_order_release);
   if (const char* e = getenv("WSTGL_STATS_SIGUSR2"); !e || strcmp(e, "0") != 0) {
     struct sigaction sa {};
@@ -1329,6 +1351,13 @@ void WstGLSetShutdownCallback(WstGLCtx* /*ctx*/, WstGLShutdownCallback cb,
   std::lock_guard<std::mutex> lk(g_shutdownLock);
   g_shutdownCb = cb;
   g_shutdownData = userData;
+}
+
+WstGLShutdownReason WstGLGetShutdownReason(WstGLCtx* /*ctx*/) {
+  // Process-scoped so it survives the context teardown the runner does before
+  // reading it.
+  return static_cast<WstGLShutdownReason>(
+      g_shutdownReason.load(std::memory_order_acquire));
 }
 
 void WstGLSetTierMax(WstGLCtx*, int /*tierMax*/) {

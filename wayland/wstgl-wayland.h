@@ -20,11 +20,26 @@ extern "C" {
 // 0 = composite only, 1 = +hole punch, 2 = +fullscreen bypass.
 void WstGLSetTierMax(WstGLCtx* ctx, int tierMax);
 
-// --- Shutdown notification (xdg_toplevel.close, plan.md 3.3) -----------------
+// --- Shutdown notification (plan.md 3.3, N-06) ------------------------------
+// The callback fires once when the nested session should end: the parent closed
+// the toplevel, the parent connection dropped, or the parent raised a protocol
+// error. It runs on the provider's dispatch thread and MUST NOT call WstGLTerm
+// (which joins that thread); it should only signal the runner's main loop.
 typedef void (*WstGLShutdownCallback)(void* userData);
 void WstGLSetShutdownCallback(WstGLCtx* ctx,
                               WstGLShutdownCallback cb,
                               void* userData);
+
+// Why the session ended, for the supervisor exit-code contract (N-06). Process-
+// scoped and readable after the compositor is torn down; the runner maps it to
+// an exit code (xdg close / signal -> 0, EOF -> 69, protocol error -> 75).
+typedef enum {
+  WSTGL_SHUTDOWN_NONE = 0,           // still running, or ended by a signal
+  WSTGL_SHUTDOWN_XDG_CLOSE = 1,      // parent closed the toplevel
+  WSTGL_SHUTDOWN_PARENT_EOF = 2,     // parent connection closed
+  WSTGL_SHUTDOWN_PROTOCOL_ERROR = 3  // parent raised a protocol error
+} WstGLShutdownReason;
+WstGLShutdownReason WstGLGetShutdownReason(WstGLCtx* ctx);
 
 // --- Stats (SIGUSR2 JSON dump, plan.md 3.10) --------------------------------
 // Fills a caller-owned buffer with a JSON stats snapshot (tier residency,
