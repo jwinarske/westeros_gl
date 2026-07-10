@@ -63,8 +63,13 @@ extern "C" {
 
 #include <dlfcn.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <poll.h>
 #include <unistd.h>
+
+#include <map>
+#include <set>
+#include <vector>
 
 #include <algorithm>
 #include <array>
@@ -102,6 +107,7 @@ using xdg_decoration_unstable_v1::client::zxdg_decoration_manager_v1_traits;
 using xdg_decoration_unstable_v1::client::zxdg_toplevel_decoration_v1_traits;
 using presentation_time::client::wp_presentation_traits;
 using presentation_time::client::wp_presentation_feedback_traits;
+using linux_dmabuf_v1::client::zwp_linux_dmabuf_feedback_v1_traits;
 
 // Logging gated by WESTEROS_GL_DEBUG (integer level), matching the DRM
 // provider's convention so both backends share one debug switch.
@@ -150,6 +156,20 @@ struct PaceStats {
   std::atomic<uint32_t> refreshNs{0};     // last reported refresh interval
 };
 
+// Parent dmabuf feedback (linux-dmabuf v4+): the format/modifier pairs the
+// parent accepts, split by whether the tranche carried the scanout flag, plus
+// the main render device. Written on the dispatch thread (or the init
+// roundtrip); read under feedbackMutex.
+struct DmabufFeedback {
+  std::vector<std::pair<uint32_t, uint64_t>> table;  // from the format_table fd
+  uint64_t mainDevice = 0;
+  std::map<uint32_t, std::set<uint64_t>> all;      // any tranche
+  std::map<uint32_t, std::set<uint64_t>> scanout;  // scanout-flagged tranches
+  std::vector<std::pair<uint32_t, uint64_t>> curTranche;  // tranche being parsed
+  uint32_t curFlags = 0;
+  bool done = false;
+};
+
 // Per-toplevel state; defined fully below. Held by pointer on the context.
 struct NativeWindow;
 
@@ -183,6 +203,15 @@ struct WstGLCtxImpl {
   int frameTimeoutMs = 150;
 
   PaceStats stats;
+
+  // dmabuf negotiation seeding (plan 3.7): the parent's default feedback and
+  // the FormatTable derived from it (computed once, after the EGLDisplay is up).
+  wl_proxy* dmabufFeedback = nullptr;
+  DmabufFeedback feedback;
+  std::mutex feedbackMutex;
+  std::vector<WstGLDmabufFormat> formatTable;
+  std::vector<std::vector<uint64_t>> formatTableMods;  // backing for modifier lists
+  std::once_flag formatTableOnce;
 
   // Dispatch thread servicing `queue`.
   std::thread dispatchThread;
@@ -532,6 +561,171 @@ void onStatsSignal(int /*sig*/) {
   }
 }
 
+// ── dmabuf negotiation seeding (plan 3.7) ────────────────────────────────────
+
+constexpr uint32_t kTrancheScanout = 1;  // ZWP..._FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT
+constexpr size_t kFormatTableEntry = 16;  // format(4) + pad(4) + modifier(8)
+
+// zwp_linux_dmabuf_feedback_v1 events (default feedback). The parent sends a
+// format_table (an mmap'able fd of format/modifier pairs), then one or more
+// tranches referencing indices into it, each with a target device and flags.
+void onDmabufFormatTable(void* data, wl_proxy*, int32_t fd, uint32_t size) {
+  auto* c = static_cast<WstGLCtxImpl*>(data);
+  void* m = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+  close(fd);
+  if (m == MAP_FAILED) {
+    WGL_ERR("dmabuf format_table mmap failed: %s", strerror(errno));
+    return;
+  }
+  const size_t n = size / kFormatTableEntry;
+  const auto* p = static_cast<const uint8_t*>(m);
+  std::lock_guard<std::mutex> lk(c->feedbackMutex);
+  c->feedback.table.clear();
+  c->feedback.table.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    uint32_t fmt = 0;
+    uint64_t mod = 0;
+    memcpy(&fmt, p + i * kFormatTableEntry, sizeof fmt);
+    memcpy(&mod, p + i * kFormatTableEntry + 8, sizeof mod);
+    c->feedback.table.emplace_back(fmt, mod);
+  }
+  munmap(m, size);
+}
+void onDmabufMainDevice(void* data, wl_proxy*, wl_array* dev) {
+  auto* c = static_cast<WstGLCtxImpl*>(data);
+  std::lock_guard<std::mutex> lk(c->feedbackMutex);
+  if (dev && dev->size >= sizeof(uint64_t))
+    memcpy(&c->feedback.mainDevice, dev->data, sizeof(uint64_t));
+}
+void onDmabufTrancheTargetDevice(void* /*data*/, wl_proxy*, wl_array* /*dev*/) {
+  // Default feedback: the main device is the target; per-tranche device is not
+  // needed for seeding.
+}
+void onDmabufTrancheFormats(void* data, wl_proxy*, wl_array* indices) {
+  auto* c = static_cast<WstGLCtxImpl*>(data);
+  std::lock_guard<std::mutex> lk(c->feedbackMutex);
+  const auto* idx = static_cast<const uint16_t*>(indices->data);
+  const size_t n = indices->size / sizeof(uint16_t);
+  for (size_t i = 0; i < n; ++i)
+    if (idx[i] < c->feedback.table.size())
+      c->feedback.curTranche.push_back(c->feedback.table[idx[i]]);
+}
+void onDmabufTrancheFlags(void* data, wl_proxy*, uint32_t flags) {
+  auto* c = static_cast<WstGLCtxImpl*>(data);
+  std::lock_guard<std::mutex> lk(c->feedbackMutex);
+  c->feedback.curFlags = flags;
+}
+void onDmabufTrancheDone(void* data, wl_proxy*) {
+  auto* c = static_cast<WstGLCtxImpl*>(data);
+  std::lock_guard<std::mutex> lk(c->feedbackMutex);
+  const bool scan = (c->feedback.curFlags & kTrancheScanout) != 0;
+  for (const auto& [fmt, mod] : c->feedback.curTranche) {
+    c->feedback.all[fmt].insert(mod);
+    if (scan)
+      c->feedback.scanout[fmt].insert(mod);
+  }
+  c->feedback.curTranche.clear();
+  c->feedback.curFlags = 0;
+}
+void onDmabufFeedbackDone(void* data, wl_proxy*) {
+  auto* c = static_cast<WstGLCtxImpl*>(data);
+  std::lock_guard<std::mutex> lk(c->feedbackMutex);
+  c->feedback.done = true;
+}
+const GenericFn kDmabufFeedbackListener[] = {
+    reinterpret_cast<GenericFn>(onDmabufFeedbackDone),        // done = 0
+    reinterpret_cast<GenericFn>(onDmabufFormatTable),         // format_table = 1
+    reinterpret_cast<GenericFn>(onDmabufMainDevice),          // main_device = 2
+    reinterpret_cast<GenericFn>(onDmabufTrancheDone),         // tranche_done = 3
+    reinterpret_cast<GenericFn>(onDmabufTrancheTargetDevice), // ..._target_device = 4
+    reinterpret_cast<GenericFn>(onDmabufTrancheFormats),      // tranche_formats = 5
+    reinterpret_cast<GenericFn>(onDmabufTrancheFlags)};       // tranche_flags = 6
+
+// Request the parent's default dmabuf feedback (v4+). No-op without a v4 dmabuf.
+void setupDmabufFeedback(WstGLCtxImpl* c) {
+  if (!c->dmabuf.proxy || c->dmabuf.version < 4)
+    return;
+  c->dmabufFeedback = wl_proxy_marshal_flags(
+      c->dmabuf.proxy, zwp_linux_dmabuf_v1_traits::Op::GetDefaultFeedback,
+      &zwp_linux_dmabuf_feedback_v1_traits::wl_iface(),
+      wl_proxy_get_version(c->dmabuf.proxy), 0, nullptr);
+  if (c->dmabufFeedback)
+    wl_proxy_add_listener(c->dmabufFeedback,
+                          (void (**)(void))kDmabufFeedbackListener, c);
+}
+
+// Build the FormatTable: for every format the local EGL can import, intersect
+// its EGL modifiers with the parent's accepted modifiers, ordering scanout-
+// eligible modifiers first. Requires an initialized EGLDisplay, so it runs on
+// the first query (by which point the renderer has called eglInitialize).
+void computeFormatTable(WstGLCtxImpl* c) {
+  const EGLDisplay dpy = c->eglDisplay;
+  if (dpy == EGL_NO_DISPLAY)
+    return;
+  auto queryFormats = reinterpret_cast<PFNEGLQUERYDMABUFFORMATSEXTPROC>(
+      eglGetProcAddress("eglQueryDmaBufFormatsEXT"));
+  auto queryMods = reinterpret_cast<PFNEGLQUERYDMABUFMODIFIERSEXTPROC>(
+      eglGetProcAddress("eglQueryDmaBufModifiersEXT"));
+  if (!queryFormats || !queryMods) {
+    WGL_ERR("EGL_EXT_image_dma_buf_import_modifiers unavailable");
+    return;
+  }
+
+  EGLint nFormats = 0;
+  if (!queryFormats(dpy, 0, nullptr, &nFormats) || nFormats <= 0)
+    return;
+  std::vector<EGLint> formats(static_cast<size_t>(nFormats));
+  queryFormats(dpy, nFormats, formats.data(), &nFormats);
+
+  std::lock_guard<std::mutex> lk(c->feedbackMutex);
+  c->formatTable.reserve(formats.size());
+  c->formatTableMods.reserve(formats.size());  // stable backing (no realloc)
+  for (const EGLint fmt : formats) {
+    const auto pit = c->feedback.all.find(static_cast<uint32_t>(fmt));
+    if (pit == c->feedback.all.end())
+      continue;  // parent does not accept this format
+
+    EGLint nMods = 0;
+    queryMods(dpy, fmt, 0, nullptr, nullptr, &nMods);
+    std::set<uint64_t> eglMods;
+    if (nMods > 0) {
+      std::vector<EGLuint64KHR> mods(static_cast<size_t>(nMods));
+      queryMods(dpy, fmt, nMods, mods.data(), nullptr, &nMods);
+      for (const auto m : mods)
+        eglMods.insert(m);
+    }
+
+    const auto sit = c->feedback.scanout.find(static_cast<uint32_t>(fmt));
+    const std::set<uint64_t>* scanMods =
+        (sit != c->feedback.scanout.end()) ? &sit->second : nullptr;
+    std::vector<uint64_t> scanoutFirst, rest;
+    for (const uint64_t m : pit->second) {
+      // An empty EGL modifier set means the format imports only with the
+      // implicit modifier; keep the parent's modifiers in that case, else
+      // require EGL to accept the modifier explicitly.
+      if (!eglMods.empty() && eglMods.find(m) == eglMods.end())
+        continue;
+      if (scanMods && scanMods->count(m))
+        scanoutFirst.push_back(m);
+      else
+        rest.push_back(m);
+    }
+    if (scanoutFirst.empty() && rest.empty())
+      continue;
+
+    std::vector<uint64_t> ordered = std::move(scanoutFirst);
+    const int scanoutCount = static_cast<int>(ordered.size());
+    ordered.insert(ordered.end(), rest.begin(), rest.end());
+    c->formatTableMods.push_back(std::move(ordered));
+    c->formatTable.push_back(WstGLDmabufFormat{
+        static_cast<uint32_t>(fmt), c->formatTableMods.back().data(),
+        static_cast<int>(c->formatTableMods.back().size()),
+        scanoutCount > 0 ? 1 : 0});
+  }
+  WGL_LOG(1, "FormatTable seeded: %zu formats (parent main_device %" PRIu64 ")",
+          c->formatTable.size(), c->feedback.mainDevice);
+}
+
 // ── Dispatch thread ─────────────────────────────────────────────────────────
 // Standard multi-thread read cycle on the private queue: drain what is already
 // queued, arm a read, poll (the parent fd plus the shutdown eventfd), then read
@@ -730,6 +924,12 @@ bool setupRegistry(WstGLCtxImpl* c) {
     WGL_ERR("parent does not offer xdg_wm_base (required for a nested toplevel)");
     return false;
   }
+
+  // Seed dmabuf negotiation from the parent's default feedback while still
+  // single-threaded, so the FormatTable's parent half is ready before clients.
+  setupDmabufFeedback(c);
+  if (c->dmabufFeedback)
+    wl_display_roundtrip_queue(dpy, c->queue);  // drain format table + tranches
   return true;
 }
 
@@ -841,6 +1041,10 @@ void WstGLTerm(WstGLCtx* ctx) {
     c->window = nullptr;
   }
 
+  if (c->dmabufFeedback) {
+    wl_proxy_destroy(c->dmabufFeedback);
+    c->dmabufFeedback = nullptr;
+  }
   destroyProxy(c->compositor);
   destroyProxy(c->xdgWmBase);
   destroyProxy(c->seat);
@@ -1041,6 +1245,24 @@ int WstGLGetStatsJson(WstGLCtx* ctx, char* buf, int bufLen) {
     return 1;
   }
   return formatStatsJson(c, buf, bufLen);
+}
+
+int WstGLGetDmabufFormats(WstGLCtx* ctx, const WstGLDmabufFormat** formats) {
+  auto* c = reinterpret_cast<WstGLCtxImpl*>(ctx);
+  if (!c)
+    return 0;
+  std::call_once(c->formatTableOnce, [c] { computeFormatTable(c); });
+  if (formats)
+    *formats = c->formatTable.data();
+  return static_cast<int>(c->formatTable.size());
+}
+
+uint64_t WstGLGetDmabufMainDevice(WstGLCtx* ctx) {
+  auto* c = reinterpret_cast<WstGLCtxImpl*>(ctx);
+  if (!c)
+    return 0;
+  std::lock_guard<std::mutex> lk(c->feedbackMutex);
+  return c->feedback.mainDevice;
 }
 
 // ==========================================================================

@@ -10,6 +10,8 @@
 
 #include "westeros-gl.h"
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -28,6 +30,27 @@ void WstGLSetShutdownCallback(WstGLCtx* ctx,
 // Fills a caller-owned buffer with a JSON stats snapshot (tier residency,
 // bridge table, fd counters, frame times); returns the number of bytes needed.
 int WstGLGetStatsJson(WstGLCtx* ctx, char* buf, int bufLen);
+
+// --- dmabuf negotiation seeding (plan.md 3.7) -------------------------------
+// A dmabuf format and the modifiers a nested client should allocate with so its
+// buffers are EGL-importable here and, where possible, scanout-eligible on the
+// parent. Seeded from intersection(parent dmabuf scanout tranche, local EGL
+// import caps); scanout-eligible modifiers are ordered first.
+typedef struct {
+  uint32_t format;            // DRM fourcc
+  const uint64_t* modifiers;  // scanout-first; owned by the context
+  int modifierCount;
+  int scanout;                // 1 if any modifier is scanout-eligible upstream
+} WstGLDmabufFormat;
+
+// Fills *formats with the context-owned FormatTable and returns its length.
+// Computed on first call (requires the renderer's EGLDisplay to be initialized)
+// and cached until WstGLTerm. Returns 0 if the backend has no dmabuf support.
+int WstGLGetDmabufFormats(WstGLCtx* ctx, const WstGLDmabufFormat** formats);
+
+// The parent's main render device (a dev_t) from dmabuf feedback, or 0 if the
+// parent reported none (e.g. no linux-dmabuf v4 feedback).
+uint64_t WstGLGetDmabufMainDevice(WstGLCtx* ctx);
 
 #ifdef __cplusplus
 }  // extern "C"
