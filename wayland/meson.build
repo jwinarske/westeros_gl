@@ -10,13 +10,55 @@ wl_client_dep = dependency('wayland-client', required : true)
 wl_egl_dep    = dependency('wayland-egl',    required : true)
 glesv2_dep    = dependency('glesv2',         required : true)
 
-# westeros-gl.h lives at the repo root; wstgl-wayland.h (D3) lives here.
-wl_inc = include_directories('..', '.')
+# --- wcs-generated client protocol bindings ---------------------------------
+# The scanner tool and header-only wl/ framework come from -Dwcs_root; the XML
+# comes from the installed wayland-protocols (+ core wayland.xml). Bindings are
+# generated into the build tree, not vendored, so they track the pinned wcs.
+wcs_root      = get_option('wcs_root')
+wcs_scanner   = find_program(
+  join_paths(wcs_root, 'build', 'src', 'wayland-cxx-scanner'),
+  'wayland-cxx-scanner',   # fall back to PATH if the build-tree copy is absent
+  required : true)
+wcs_fw_inc    = include_directories(join_paths(wcs_root, 'include'), is_system : true)
 
-# TODO(P0.2): wcs-generated client bindings (xdg-shell, xdg-decoration-unstable-v1,
-# viewporter, fractional-scale-v1, linux-dmabuf-v1 v4, presentation-time) sourced
-# from -Dwcs_root. Unused until generation is wired.
-# wcs_root = get_option('wcs_root')
+wl_protos_dep = dependency('wayland-protocols', required : true)
+wp_dir        = wl_protos_dep.get_variable(pkgconfig : 'pkgdatadir')
+wl_core_dir   = dependency('wayland-scanner', required : true).get_variable(
+  pkgconfig : 'pkgdatadir')
+
+# name -> XML source. wl_core is wl_compositor/surface/subsurface/seat/etc.
+wcs_protocols = [
+  ['wayland',            join_paths(wl_core_dir, 'wayland.xml')],
+  ['xdg-shell',          join_paths(wp_dir, 'stable/xdg-shell/xdg-shell.xml')],
+  ['xdg-decoration',     join_paths(wp_dir, 'unstable/xdg-decoration/xdg-decoration-unstable-v1.xml')],
+  ['viewporter',         join_paths(wp_dir, 'stable/viewporter/viewporter.xml')],
+  ['fractional-scale',   join_paths(wp_dir, 'staging/fractional-scale/fractional-scale-v1.xml')],
+  ['linux-dmabuf',       join_paths(wp_dir, 'stable/linux-dmabuf/linux-dmabuf-v1.xml')],
+  ['presentation-time',  join_paths(wp_dir, 'stable/presentation-time/presentation-time.xml')],
+]
+
+wcs_generated = []
+foreach p : wcs_protocols
+  wcs_generated += custom_target('wcs-' + p[0],
+    input   : p[1],
+    output  : p[0].underscorify() + '_client.hpp',
+    command : [wcs_scanner, '--mode=client-header', '--std=c++23',
+               '--emit-interface-tables', '@INPUT@', '@OUTPUT@'])
+endforeach
+
+# westeros-gl.h lives at the repo root; wstgl-wayland.h (D3) lives here; the
+# generated headers land in this target's build dir.
+wl_inc = [include_directories('..', '.'), wcs_fw_inc]
+
+# Verify the generated bindings compile against the wl/ framework (RK-6: guards
+# the ArgType::NewId LP64 defect class -- absent in the pinned wcs, locked here).
+static_library('wcs-generated-check',
+  'wcs-generated-check.cpp',
+  wcs_generated,
+  include_directories : wl_inc,
+  dependencies : [wl_client_dep],
+  build_by_default : true,
+  install : false)
 
 # D1: libwesteros_gl.so -- Wayland provider (same soname as the DRM backend).
 westeros_gl = shared_library('westeros_gl',

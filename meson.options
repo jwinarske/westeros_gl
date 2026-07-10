@@ -12,5 +12,5 @@ option('drm_cxx_root',
 
 option('wcs_root',
   type        : 'string',
-  value       : '',
-  description  : 'Wayland backend only: path to a wayland-cxx-scanner build/install providing generated client protocol bindings (empty until P0.2 wires generation)')
+  value       : '/mnt/raid10/workspace-automation/app/wayland-cxx-scanner',
+  description  : 'Wayland backend only: path to a wayland-cxx-scanner checkout providing the wayland-cxx-scanner tool (under build/src/) and the header-only wl/ framework (under include/)')
