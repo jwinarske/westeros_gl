@@ -161,7 +161,7 @@ then connect with `WAYLAND_DISPLAY=westeros-0`.
 | `WSTGL_RENDERER_MODULE` | `libwesteros_render_gl.so.0.0.0` | renderer the runner loads |
 | `WSTGL_DISPLAY_NAME` / `WSTGL_OUTPUT_WIDTH` / `_HEIGHT` / `WSTGL_FRAMERATE` | `westeros-0` / `1280` / `720` / — | runner output config |
 
-### Exit codes (supervisor contract, N-06)
+### Exit codes (supervisor contract)
 
 | Code | Cause |
 |---|---|
@@ -176,10 +176,9 @@ then connect with `WAYLAND_DISPLAY=westeros-0`.
 
 Unit tests run under `meson test`:
 
-- **api-surface** (T-U04) — the provider exports exactly the `WstGL*` symbols the
+- **api-surface** — the provider exports exactly the `WstGL*` symbols the
   renderer references; the pixmap path reports unsupported without crashing.
-- **scene-classifier** (T-U13) — the Tier 2 predicate and promotion/demotion
-  hysteresis.
+- **scene-classifier** — the Tier 2 predicate and promotion/demotion hysteresis.
 
 The graphics paths are verified against a live host compositor (see the commit
 history): 60 GL frames rendered into the nested toplevel; frame pacing capped at
@@ -200,7 +199,7 @@ back to software/SHM. So a *hardware* dmabuf nested client, and therefore the
 live Tier 2 / Tier 1 client-driven paths, cannot be exercised on an unpatched
 Westeros; the mechanisms and the classifier are each verified independently
 instead. Unblocking needs Westeros to gain xdg-shell or a feedback-v4 patch (both
-upstream, out of scope here). See `plan.md` §1.4.
+upstream, out of scope here).
 
 ---
 
@@ -216,7 +215,6 @@ upstream, out of scope here). See `plan.md` §1.4.
 | `wayland/westeros-desktop.cpp` | runner (D4) |
 | `wayland/meson.build` | wcs generation + all Wayland targets |
 | `tools/verify-upstream-refs.sh` | grounding-reference gate against the pinned Westeros |
-| `plan.md` | implementation & test plan (corrections folded in place) |
 
 ## License
 
