@@ -24,10 +24,12 @@
  * multi-thread-safe prepare_read / read_events pattern, woken for shutdown by
  * an eventfd. It is joined before the display is disconnected.
  *
- * This translation unit implements the connection core: connect, registry,
- * private queue, global binding, and the dispatch thread. The xdg surface
- * lifecycle, EGL shadow symbols, and frame pacing arrive in later work; the
- * WstGLCreateNativeWindow / pixmap entry points are stubs here.
+ * This translation unit implements the connection core (connect, registry,
+ * private queue, global binding, dispatch thread) and the xdg_toplevel
+ * lifecycle: WstGLCreateNativeWindow maps a fixed-size xdg_toplevel, blocks on
+ * the first configure, and returns a wl_egl_window for the renderer to draw
+ * into. The EGL shadow symbols and frame pacing arrive in later work; the
+ * pixmap entry points are unsupported (N3).
  *
  * Parent socket selection: WSTGL_PARENT_DISPLAY overrides WAYLAND_DISPLAY.
  *
@@ -37,6 +39,7 @@
 // clang-format on
 
 #include "westeros-gl.h"
+#include "wstgl-wayland.h"  // WstGLShutdownCallback + Wayland-backend extensions
 
 // wcs-generated client protocol bindings (interface traits + versions).
 #include "wayland_client.hpp"
@@ -52,6 +55,7 @@
 
 extern "C" {
 #include <wayland-client-core.h>
+#include <wayland-egl.h>
 }
 
 #include <sys/eventfd.h>
@@ -61,6 +65,8 @@ extern "C" {
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -77,10 +83,14 @@ namespace {
 // macros are plain #defines and need no using-declaration.
 using wayland::client::wl_compositor_traits;
 using wayland::client::wl_seat_traits;
+using wayland::client::wl_surface_traits;
+using xdg_shell::client::xdg_surface_traits;
+using xdg_shell::client::xdg_toplevel_traits;
 using xdg_shell::client::xdg_wm_base_traits;
 using linux_dmabuf_v1::client::zwp_linux_dmabuf_v1_traits;
 using viewporter::client::wp_viewporter_traits;
 using xdg_decoration_unstable_v1::client::zxdg_decoration_manager_v1_traits;
+using xdg_decoration_unstable_v1::client::zxdg_toplevel_decoration_v1_traits;
 
 // Logging gated by WESTEROS_GL_DEBUG (integer level), matching the DRM
 // provider's convention so both backends share one debug switch.
@@ -113,6 +123,9 @@ struct BoundGlobal {
   explicit operator bool() const noexcept { return proxy != nullptr; }
 };
 
+// Per-toplevel state; defined fully below. Held by pointer on the context.
+struct NativeWindow;
+
 }  // namespace
 
 // Defined at global scope to match the `struct WstGLCtxImpl` forward declaration
@@ -135,6 +148,20 @@ struct WstGLCtxImpl {
   std::thread dispatchThread;
   std::atomic<bool> running{false};
   int wakeFd = -1;                    // eventfd; write wakes the poll to stop
+
+  // Serializes window-proxy teardown against the dispatch thread's event
+  // dispatch. The dispatch thread holds it only around dispatch_queue_pending.
+  std::mutex dispatchLock;
+
+  // Single nested toplevel (N1). Lifetime guarded by g_ctxLock.
+  NativeWindow* window = nullptr;
+
+  // Runner shutdown callback (xdg_toplevel.close). Guarded by its own lock so
+  // the dispatch thread never contends g_ctxLock, which WstGLTerm holds across
+  // the thread join.
+  std::mutex cbLock;
+  WstGLShutdownCallback shutdownCb = nullptr;
+  void* shutdownData = nullptr;
 };
 
 namespace {
@@ -143,6 +170,113 @@ namespace {
 // context through g_ctx under g_ctxLock. One nested compositor == one context.
 WstGLCtxImpl* g_ctx = nullptr;
 std::mutex g_ctxLock;
+
+// ── Native window (xdg_toplevel lifecycle) ──────────────────────────────────
+struct NativeWindow {
+  WstGLCtxImpl* ctx = nullptr;
+  wl_proxy* surface = nullptr;       // wl_surface
+  wl_proxy* xdgSurface = nullptr;    // xdg_surface
+  wl_proxy* xdgToplevel = nullptr;   // xdg_toplevel
+  wl_proxy* decoration = nullptr;    // zxdg_toplevel_decoration_v1 (optional)
+  wl_egl_window* eglWindow = nullptr;
+  int width = 0;
+  int height = 0;
+
+  // First-configure handshake: WstGLCreateNativeWindow (render thread) waits;
+  // the xdg_surface.configure listener (dispatch thread) acks and signals.
+  std::mutex m;
+  std::condition_variable cv;
+  bool configured = false;
+  bool closed = false;
+};
+
+constexpr uint32_t kDecoModeServerSide = 2;  // zxdg_toplevel_decoration_v1.mode
+
+// libwayland listener arrays are C function-pointer tables in event order.
+using GenericFn = void (*)(void);
+
+// xdg_wm_base.ping -> pong, answered unconditionally from the dispatch thread; a
+// missed pong makes the parent consider us unresponsive and kill the window.
+void onPing(void* /*data*/, wl_proxy* wmBase, uint32_t serial) {
+  wl_proxy_marshal_flags(wmBase, xdg_wm_base_traits::Op::Pong, nullptr,
+                         wl_proxy_get_version(wmBase), 0, serial);
+}
+const GenericFn kWmBaseListener[] = {reinterpret_cast<GenericFn>(onPing)};
+
+// xdg_surface.configure -> ack immediately, then release CreateNativeWindow.
+void onXdgSurfaceConfigure(void* data, wl_proxy* xdgSurface, uint32_t serial) {
+  wl_proxy_marshal_flags(xdgSurface, xdg_surface_traits::Op::AckConfigure, nullptr,
+                         wl_proxy_get_version(xdgSurface), 0, serial);
+  auto* w = static_cast<NativeWindow*>(data);
+  {
+    std::lock_guard<std::mutex> lk(w->m);
+    w->configured = true;
+  }
+  w->cv.notify_all();
+}
+const GenericFn kXdgSurfaceListener[] = {
+    reinterpret_cast<GenericFn>(onXdgSurfaceConfigure)};
+
+// xdg_toplevel events. v1 uses fixed geometry (min == max), so a configure size
+// suggestion is advisory; close initiates shutdown via the runner callback.
+void onToplevelConfigure(void* /*data*/, wl_proxy*, int32_t w, int32_t h,
+                         wl_array* /*states*/) {
+  if (w && h)
+    WGL_LOG(2, "toplevel configure suggests %dx%d (fixed size in v1, ignored)", w,
+            h);
+}
+void onToplevelClose(void* data, wl_proxy*) {
+  auto* win = static_cast<NativeWindow*>(data);
+  WstGLCtxImpl* c = win->ctx;
+  {
+    std::lock_guard<std::mutex> lk(win->m);
+    win->closed = true;
+  }
+  win->cv.notify_all();
+  WGL_LOG(1, "xdg_toplevel.close received");
+  WstGLShutdownCallback cb = nullptr;
+  void* cbData = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(c->cbLock);
+    cb = c->shutdownCb;
+    cbData = c->shutdownData;
+  }
+  if (cb)
+    cb(cbData);  // runs on the dispatch thread; must not call WstGLTerm
+}
+void onToplevelConfigureBounds(void* /*data*/, wl_proxy*, int32_t /*w*/,
+                               int32_t /*h*/) {}
+void onToplevelWmCapabilities(void* /*data*/, wl_proxy*, wl_array* /*caps*/) {}
+const GenericFn kXdgToplevelListener[] = {
+    reinterpret_cast<GenericFn>(onToplevelConfigure),
+    reinterpret_cast<GenericFn>(onToplevelClose),
+    reinterpret_cast<GenericFn>(onToplevelConfigureBounds),
+    reinterpret_cast<GenericFn>(onToplevelWmCapabilities)};
+
+// zxdg_toplevel_decoration_v1.configure -> the mode the parent chose. We ask for
+// server-side; a client_side reply is tolerated (proceed undecorated).
+void onDecorationConfigure(void* /*data*/, wl_proxy*, uint32_t mode) {
+  WGL_LOG(1, "decoration mode %u (%s)", mode,
+          mode == kDecoModeServerSide ? "server-side" : "client-side");
+}
+const GenericFn kDecorationListener[] = {
+    reinterpret_cast<GenericFn>(onDecorationConfigure)};
+
+// Send the destructor request for each live window proxy and free it. Call with
+// the dispatch thread quiesced: dispatchLock held, or the thread already joined.
+void teardownWindowProxies(NativeWindow* w) {
+  auto destroy = [](wl_proxy*& p, uint32_t destroyOp) {
+    if (p) {
+      wl_proxy_marshal_flags(p, destroyOp, nullptr, wl_proxy_get_version(p),
+                             WL_MARSHAL_FLAG_DESTROY);
+      p = nullptr;
+    }
+  };
+  destroy(w->decoration, zxdg_toplevel_decoration_v1_traits::Op::Destroy);
+  destroy(w->xdgToplevel, xdg_toplevel_traits::Op::Destroy);
+  destroy(w->xdgSurface, xdg_surface_traits::Op::Destroy);
+  destroy(w->surface, wl_surface_traits::Op::Destroy);
+}
 
 // ── Dispatch thread ─────────────────────────────────────────────────────────
 // Standard multi-thread read cycle on the private queue: drain what is already
@@ -154,8 +288,11 @@ void dispatchThreadMain(WstGLCtxImpl* c) {
   const int wlFd = wl_display_get_fd(dpy);
 
   while (c->running.load(std::memory_order_acquire)) {
-    // Drain events already queued for our queue, then announce a read.
+    // Drain events already queued for our queue, then announce a read. Dispatch
+    // runs under dispatchLock so window-proxy teardown cannot race event
+    // delivery on those proxies.
     while (wl_display_prepare_read_queue(dpy, c->queue) != 0) {
+      std::lock_guard<std::mutex> lk(c->dispatchLock);
       if (wl_display_dispatch_queue_pending(dpy, c->queue) < 0) {
         WGL_ERR("dispatch_queue_pending failed: %s", strerror(errno));
         c->running.store(false, std::memory_order_release);
@@ -213,6 +350,7 @@ void dispatchThreadMain(WstGLCtxImpl* c) {
         c->running.store(false, std::memory_order_release);
         return;
       }
+      std::lock_guard<std::mutex> lk(c->dispatchLock);
       if (wl_display_dispatch_queue_pending(dpy, c->queue) < 0) {
         WGL_ERR("dispatch_queue_pending failed: %s", strerror(errno));
         c->running.store(false, std::memory_order_release);
@@ -251,9 +389,14 @@ void onGlobal(WstGLCtxImpl* c,
   if (iface == wl_compositor_traits::interface_name)
     c->compositor = bindGlobal<wl_compositor_traits>(reg, name, version,
                                                      WL_COMPOSITOR_INTERFACE_VERSION);
-  else if (iface == xdg_wm_base_traits::interface_name)
+  else if (iface == xdg_wm_base_traits::interface_name) {
     c->xdgWmBase = bindGlobal<xdg_wm_base_traits>(reg, name, version,
                                                   XDG_WM_BASE_INTERFACE_VERSION);
+    // Answer ping from the moment we bind, before any window exists.
+    if (c->xdgWmBase.proxy)
+      wl_proxy_add_listener(c->xdgWmBase.proxy,
+                            (void (**)(void))kWmBaseListener, c);
+  }
   else if (iface == wl_seat_traits::interface_name)
     c->seat = bindGlobal<wl_seat_traits>(reg, name, version,
                                          WL_SEAT_INTERFACE_VERSION);
@@ -403,6 +546,15 @@ void WstGLTerm(WstGLCtx* ctx) {
     c->dispatchThread.join();
   }
 
+  // Thread is joined: window teardown needs no dispatchLock.
+  if (c->window) {
+    if (c->window->eglWindow)
+      wl_egl_window_destroy(c->window->eglWindow);
+    teardownWindowProxies(c->window);
+    delete c->window;
+    c->window = nullptr;
+  }
+
   destroyProxy(c->compositor);
   destroyProxy(c->xdgWmBase);
   destroyProxy(c->seat);
@@ -410,6 +562,7 @@ void WstGLTerm(WstGLCtx* ctx) {
   destroyProxy(c->viewporter);
   destroyProxy(c->decoration);
 
+  wl_display_flush(c->display.Get());  // push destructor requests to the parent
   c->registry.Reset();  // before disconnect: touches display internals
 
   if (c->wakeFd >= 0)
@@ -423,14 +576,151 @@ void WstGLTerm(WstGLCtx* ctx) {
   delete c;  // DisplayHandle dtor disconnects last
 }
 
-void* WstGLCreateNativeWindow(WstGLCtx*, int, int, int, int) {
-  // xdg surface lifecycle lands in later work; the renderer tolerates a null
-  // native window during bring-up.
-  WGL_LOG(1, "WstGLCreateNativeWindow: not yet implemented");
-  return nullptr;
+void* WstGLCreateNativeWindow(WstGLCtx* ctx, int /*x*/, int /*y*/, int width,
+                              int height) {
+  auto* c = reinterpret_cast<WstGLCtxImpl*>(ctx);
+  if (!c || width <= 0 || height <= 0) {
+    WGL_ERR("CreateNativeWindow: bad args (%dx%d)", width, height);
+    return nullptr;
+  }
+
+  auto* w = new NativeWindow();
+  w->ctx = c;
+  w->width = width;
+  w->height = height;
+
+  // A helper to tear down and bail out on any failure before the window maps.
+  // Proxies are torn down under dispatchLock since the dispatch thread is live.
+  auto fail = [&](const char* msg) -> void* {
+    WGL_ERR("CreateNativeWindow: %s", msg);
+    {
+      std::lock_guard<std::mutex> d(c->dispatchLock);
+      teardownWindowProxies(w);
+    }
+    delete w;
+    return nullptr;
+  };
+
+  // wl_compositor.create_surface -> wl_surface.
+  w->surface = wl_proxy_marshal_flags(
+      c->compositor.proxy, wl_compositor_traits::Op::CreateSurface,
+      &wl_surface_traits::wl_iface(),
+      wl_proxy_get_version(c->compositor.proxy), 0, nullptr);
+  if (!w->surface)
+    return fail("create_surface failed");
+
+  // xdg_wm_base.get_xdg_surface(surface) -> xdg_surface.
+  w->xdgSurface = wl_proxy_marshal_flags(
+      c->xdgWmBase.proxy, xdg_wm_base_traits::Op::GetXdgSurface,
+      &xdg_surface_traits::wl_iface(), wl_proxy_get_version(c->xdgWmBase.proxy),
+      0, nullptr, w->surface);
+  if (!w->xdgSurface)
+    return fail("get_xdg_surface failed");
+  wl_proxy_add_listener(w->xdgSurface, (void (**)(void))kXdgSurfaceListener, w);
+
+  // xdg_surface.get_toplevel -> xdg_toplevel.
+  w->xdgToplevel = wl_proxy_marshal_flags(
+      w->xdgSurface, xdg_surface_traits::Op::GetToplevel,
+      &xdg_toplevel_traits::wl_iface(), wl_proxy_get_version(w->xdgSurface), 0,
+      nullptr);
+  if (!w->xdgToplevel)
+    return fail("get_toplevel failed");
+  wl_proxy_add_listener(w->xdgToplevel, (void (**)(void))kXdgToplevelListener, w);
+
+  const uint32_t tv = wl_proxy_get_version(w->xdgToplevel);
+  wl_proxy_marshal_flags(w->xdgToplevel, xdg_toplevel_traits::Op::SetAppId,
+                         nullptr, tv, 0, "com.groundplane.westeros");
+  const char* title = getenv("WSTGL_TITLE");
+  wl_proxy_marshal_flags(w->xdgToplevel, xdg_toplevel_traits::Op::SetTitle,
+                         nullptr, tv, 0,
+                         (title && title[0]) ? title : "Westeros");
+
+  // v1 fixed geometry: min == max pins the toplevel to the requested size.
+  wl_proxy_marshal_flags(w->xdgToplevel, xdg_toplevel_traits::Op::SetMinSize,
+                         nullptr, tv, 0, width, height);
+  wl_proxy_marshal_flags(w->xdgToplevel, xdg_toplevel_traits::Op::SetMaxSize,
+                         nullptr, tv, 0, width, height);
+
+  // Request server-side decorations when the parent offers them; the configure
+  // reply (handled on the dispatch thread) may downgrade to client-side, which
+  // we tolerate by proceeding undecorated.
+  if (c->decoration.proxy) {
+    w->decoration = wl_proxy_marshal_flags(
+        c->decoration.proxy,
+        zxdg_decoration_manager_v1_traits::Op::GetToplevelDecoration,
+        &zxdg_toplevel_decoration_v1_traits::wl_iface(),
+        wl_proxy_get_version(c->decoration.proxy), 0, nullptr, w->xdgToplevel);
+    if (w->decoration) {
+      wl_proxy_add_listener(w->decoration,
+                            (void (**)(void))kDecorationListener, w);
+      wl_proxy_marshal_flags(w->decoration,
+                             zxdg_toplevel_decoration_v1_traits::Op::SetMode,
+                             nullptr, wl_proxy_get_version(w->decoration), 0,
+                             kDecoModeServerSide);
+    }
+  }
+
+  // Initial commit with no buffer (xdg protocol requirement), then flush so the
+  // parent sends the first configure. The dispatch thread acks it and signals.
+  wl_proxy_marshal_flags(w->surface, wl_surface_traits::Op::Commit, nullptr,
+                         wl_proxy_get_version(w->surface), 0);
+  wl_display_flush(c->display.Get());
+
+  const char* toEnv = getenv("WSTGL_CONFIGURE_TIMEOUT_MS");
+  const int toMs = toEnv ? atoi(toEnv) : 2000;
+  {
+    std::unique_lock<std::mutex> lk(w->m);
+    if (!w->cv.wait_for(lk, std::chrono::milliseconds(toMs),
+                        [w] { return w->configured || w->closed; })) {
+      lk.unlock();
+      return fail("timed out waiting for first xdg configure");
+    }
+    if (w->closed) {
+      lk.unlock();
+      return fail("parent closed the toplevel before it mapped");
+    }
+  }
+
+  w->eglWindow = wl_egl_window_create(reinterpret_cast<wl_surface*>(w->surface),
+                                      width, height);
+  if (!w->eglWindow)
+    return fail("wl_egl_window_create failed");
+
+  {
+    std::lock_guard<std::mutex> g(g_ctxLock);
+    c->window = w;  // single toplevel (N1)
+  }
+  // Configured, not yet visibly mapped: the toplevel maps once the renderer
+  // attaches its first buffer (via the EGL swap path, added later).
+  WGL_LOG(1, "native window configured %dx%d, wl_egl_window %p", width, height,
+          static_cast<void*>(w->eglWindow));
+  return w->eglWindow;
 }
 
-void WstGLDestroyNativeWindow(WstGLCtx*, void*) {}
+void WstGLDestroyNativeWindow(WstGLCtx* ctx, void* nativeWindow) {
+  auto* c = reinterpret_cast<WstGLCtxImpl*>(ctx);
+  if (!c || !nativeWindow)
+    return;
+
+  std::lock_guard<std::mutex> g(g_ctxLock);
+  NativeWindow* w = c->window;
+  if (!w || w->eglWindow != nativeWindow) {
+    WGL_LOG(1, "DestroyNativeWindow: unknown window %p", nativeWindow);
+    return;
+  }
+
+  // Mesa's wl_egl_window is client-side; the wl proxies are torn down while the
+  // dispatch thread is quiesced.
+  wl_egl_window_destroy(w->eglWindow);
+  w->eglWindow = nullptr;
+  {
+    std::lock_guard<std::mutex> d(c->dispatchLock);
+    teardownWindowProxies(w);
+  }
+  wl_display_flush(c->display.Get());
+  c->window = nullptr;
+  delete w;
+}
 
 // Pixmap path is not supported on the Wayland backend (N3); render-gl callers
 // tolerate false/0 and fall back.
@@ -438,5 +728,33 @@ bool WstGLGetNativePixmap(WstGLCtx*, void*, void**) { return false; }
 void WstGLGetNativePixmapDimensions(WstGLCtx*, void*, int*, int*) {}
 void* WstGLGetEGLNativePixmap(WstGLCtx*, void*) { return nullptr; }
 void WstGLReleaseNativePixmap(WstGLCtx*, void*) {}
+
+// ── wstgl-wayland.h extensions ──────────────────────────────────────────────
+
+void WstGLSetShutdownCallback(WstGLCtx* ctx, WstGLShutdownCallback cb,
+                              void* userData) {
+  auto* c = reinterpret_cast<WstGLCtxImpl*>(ctx);
+  if (!c)
+    return;
+  std::lock_guard<std::mutex> lk(c->cbLock);
+  c->shutdownCb = cb;
+  c->shutdownData = userData;
+}
+
+void WstGLSetTierMax(WstGLCtx*, int /*tierMax*/) {
+  // Tier control lands with the renderer module; no-op in the provider core.
+}
+
+int WstGLGetStatsJson(WstGLCtx*, char* buf, int bufLen) {
+  // Stats surface lands later; emit an empty object so callers get valid JSON.
+  static const char kEmpty[] = "{}";
+  const int need = static_cast<int>(sizeof(kEmpty));  // includes NUL
+  if (buf && bufLen > 0) {
+    const int n = bufLen < need ? bufLen : need;
+    memcpy(buf, kEmpty, static_cast<size_t>(n));
+    buf[n - 1] = '\0';
+  }
+  return need;
+}
 
 }  // extern "C"
