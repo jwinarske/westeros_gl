@@ -58,6 +58,10 @@ extern "C" {
 #include <wayland-egl.h>
 }
 
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+
+#include <dlfcn.h>
 #include <sys/eventfd.h>
 #include <poll.h>
 #include <unistd.h>
@@ -143,6 +147,9 @@ struct WstGLCtxImpl {
   BoundGlobal dmabuf;
   BoundGlobal viewporter;
   BoundGlobal decoration;
+
+  // The parent's EGLDisplay, resolved lazily by the eglGetDisplay interposer.
+  EGLDisplay eglDisplay = EGL_NO_DISPLAY;
 
   // Dispatch thread servicing `queue`.
   std::thread dispatchThread;
@@ -499,6 +506,13 @@ WstGLCtx* WstGLInit(void) {
   }
   WGL_LOG(1, "connected to parent display %s", name ? name : "(WAYLAND_DISPLAY)");
 
+  // The eglGetDisplay interposer needs the Wayland EGL platform. Warn early if
+  // it is absent (Mesa always advertises it).
+  const char* clientExts = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+  if (!clientExts || (!strstr(clientExts, "EGL_KHR_platform_wayland") &&
+                      !strstr(clientExts, "EGL_EXT_platform_wayland")))
+    WGL_ERR("EGL platform_wayland not advertised; eglGetDisplay redirect may fail");
+
   c->queue = wl_display_create_queue(c->display.Get());
   if (!c->queue) {
     WGL_ERR("wl_display_create_queue failed");
@@ -755,6 +769,53 @@ int WstGLGetStatsJson(WstGLCtx*, char* buf, int bufLen) {
     buf[n - 1] = '\0';
   }
   return need;
+}
+
+// ==========================================================================
+// EGL interposers (§3.2). Real symbols resolved via RTLD_NEXT; the renderer
+// links -lwesteros_gl before -lEGL so these shadow the real entry points.
+// ==========================================================================
+
+EGLDisplay eglGetDisplay(EGLNativeDisplayType display_id) {
+  static auto real = reinterpret_cast<EGLDisplay (*)(EGLNativeDisplayType)>(
+      dlsym(RTLD_NEXT, "eglGetDisplay"));
+
+  std::lock_guard<std::mutex> g(g_ctxLock);
+  // Redirect Westeros's eglGetDisplay(EGL_DEFAULT_DISPLAY) (R1) onto the parent
+  // Wayland connection so Mesa's wayland-egl platform drives our toplevel.
+  if (g_ctx && display_id == EGL_DEFAULT_DISPLAY) {
+    auto getPlatform = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(
+        eglGetProcAddress("eglGetPlatformDisplayEXT"));
+    if (getPlatform) {
+      EGLDisplay d = getPlatform(EGL_PLATFORM_WAYLAND_KHR, g_ctx->display.Get(),
+                                 nullptr);
+      g_ctx->eglDisplay = d;
+      WGL_LOG(1, "eglGetDisplay -> wayland platform display %p",
+              static_cast<void*>(d));
+      return d;
+    }
+    WGL_ERR("eglGetPlatformDisplayEXT unavailable; falling through");
+  }
+  return real ? real(display_id) : EGL_NO_DISPLAY;
+}
+
+EGLBoolean eglSwapInterval(EGLDisplay dpy, EGLint interval) {
+  static auto real = reinterpret_cast<EGLBoolean (*)(EGLDisplay, EGLint)>(
+      dlsym(RTLD_NEXT, "eglSwapInterval"));
+  // Frame pacing is the provider's (added later); never let Mesa block on the
+  // parent's frame callbacks -- an occluded window would stall the render thread
+  // and, with it, Westeros client dispatch.
+  if (interval != 0)
+    WGL_LOG(2, "eglSwapInterval(%d) forced to 0", interval);
+  return real ? real(dpy, 0) : EGL_FALSE;
+}
+
+EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
+  static auto real = reinterpret_cast<EGLBoolean (*)(EGLDisplay, EGLSurface)>(
+      dlsym(RTLD_NEXT, "eglSwapBuffers"));
+  // Frame pacing and the Tier 2 direct-attach skip hook arrive later; for now
+  // pass through to Mesa's wayland-egl swap (attach + commit on our wl_surface).
+  return real ? real(dpy, surface) : EGL_FALSE;
 }
 
 }  // extern "C"
