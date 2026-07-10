@@ -241,10 +241,15 @@ struct WstGLCtxImpl {
   // hotplug re-issue). Set from the dispatch thread; consumed on the query path.
   std::atomic<bool> formatTableDirty{true};
 
-  // BufferBridge (plan 3.5): client dmabuf key -> cached parent wl_buffer.
-  // Written from the render thread (bridge) and dispatch thread (release);
-  // guarded by bridgeMutex.
+  // BufferBridge (plan 3.5): client dmabuf key -> cached parent wl_buffer, and
+  // the reverse for the parent's wl_buffer.release event. Release chaining holds
+  // the client buffer until the parent releases the bridged one and it is no
+  // longer the attached frame; released keys queue for the renderer module to
+  // drain and hand back to its clients. Guarded by bridgeMutex.
   std::map<void*, wl_proxy*> bridgeCache;
+  std::map<wl_proxy*, void*> parentToKey;
+  std::vector<void*> releasedKeys;
+  void* lastAttachedKey = nullptr;
   std::mutex bridgeMutex;
 
   // Explicit sync (plan 3.9): a render node and two drm syncobj timelines
@@ -839,10 +844,20 @@ void computeFormatTable(WstGLCtxImpl* c) {
 
 // ── BufferBridge + Tier 2 passthrough (plan 3.5/3.6) ─────────────────────────
 
-// wl_buffer.release for a bridged parent buffer. Release chaining (signaling the
-// originating client buffer) is exposed to the renderer module later; for now
-// the parent's release just means the buffer is free to reattach.
-void onBridgedBufferRelease(void* /*data*/, wl_proxy* /*buffer*/) {}
+// wl_buffer.release for a bridged parent buffer: the parent is done reading it
+// (implicit sync -> GPU reads complete; explicit sync -> after the release
+// point). Chain it back to the originating client buffer -- unless it is still
+// the attached frame -- by queueing its key for the renderer module to drain.
+void onBridgedBufferRelease(void* data, wl_proxy* buffer) {
+  auto* c = static_cast<WstGLCtxImpl*>(data);
+  std::lock_guard<std::mutex> lk(c->bridgeMutex);
+  const auto it = c->parentToKey.find(buffer);
+  if (it == c->parentToKey.end())
+    return;
+  void* key = it->second;
+  if (key != c->lastAttachedKey)
+    c->releasedKeys.push_back(key);
+}
 const GenericFn kBridgedBufferListener[] = {
     reinterpret_cast<GenericFn>(onBridgedBufferRelease)};
 
@@ -1376,6 +1391,9 @@ void WstGLTerm(WstGLCtx* ctx) {
     if (buf)
       wl_proxy_destroy(buf);
   c->bridgeCache.clear();
+  c->parentToKey.clear();
+  c->releasedKeys.clear();
+  c->lastAttachedKey = nullptr;
 
   if (c->dmabufFeedback) {
     wl_proxy_destroy(c->dmabufFeedback);
@@ -1671,9 +1689,13 @@ bool WstGLPassthroughDmabuf(WstGLCtx* ctx, void* key, uint32_t format,
     } else {
       buf = bridgeCreateParentBuffer(c, format, modifier, width, height,
                                      planeCount, fds, offsets, strides);
-      if (buf)
+      if (buf) {
         c->bridgeCache[key] = buf;
+        c->parentToKey[buf] = key;
+      }
     }
+    if (buf)
+      c->lastAttachedKey = key;  // this frame's buffer is the attached one
   }
   if (!buf)
     return false;
@@ -1690,10 +1712,31 @@ void WstGLReleaseBridgedBuffer(WstGLCtx* ctx, void* key) {
   std::lock_guard<std::mutex> lk(c->bridgeMutex);
   const auto it = c->bridgeCache.find(key);
   if (it != c->bridgeCache.end()) {
-    if (it->second)
+    if (it->second) {
+      c->parentToKey.erase(it->second);
       wl_proxy_destroy(it->second);
+    }
     c->bridgeCache.erase(it);
   }
+  if (c->lastAttachedKey == key)
+    c->lastAttachedKey = nullptr;
+  c->releasedKeys.erase(
+      std::remove(c->releasedKeys.begin(), c->releasedKeys.end(), key),
+      c->releasedKeys.end());
+}
+
+int WstGLDrainReleasedBuffers(WstGLCtx* ctx, void** keys, int maxKeys) {
+  WstGLCtxImpl* c = resolveCtx(ctx);
+  if (!c || !keys || maxKeys <= 0)
+    return 0;
+  std::lock_guard<std::mutex> lk(c->bridgeMutex);
+  const int n = static_cast<int>(c->releasedKeys.size()) < maxKeys
+                    ? static_cast<int>(c->releasedKeys.size())
+                    : maxKeys;
+  for (int i = 0; i < n; ++i)
+    keys[i] = c->releasedKeys[i];
+  c->releasedKeys.erase(c->releasedKeys.begin(), c->releasedKeys.begin() + n);
+  return n;
 }
 
 bool WstGLSetVideoSurface(WstGLCtx* ctx, void* key, int x, int y, int width,
@@ -1751,9 +1794,13 @@ bool WstGLSetVideoSurface(WstGLCtx* ctx, void* key, int x, int y, int width,
     } else {
       buf = bridgeCreateParentBuffer(c, format, modifier, width, height,
                                      planeCount, fds, offsets, strides);
-      if (buf)
+      if (buf) {
         c->bridgeCache[key] = buf;
+        c->parentToKey[buf] = key;
+      }
     }
+    if (buf)
+      c->lastAttachedKey = key;
   }
   if (!buf)
     return false;

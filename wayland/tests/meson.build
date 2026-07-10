@@ -33,7 +33,7 @@ test('parent-eof', executable('t-parent-eof',
 
 live_deps = [egl_dep, glesv2_dep, gbm_test_dep]
 foreach t : ['connection', 'egl-render', 'format-table',
-             'tier2-passthrough', 'tier1-holepunch']
+             'tier2-passthrough', 'tier1-holepunch', 'release-chaining']
   test(t, executable('t-' + t, 'test-' + t + '.cpp',
     include_directories : test_inc, link_with : westeros_gl,
     dependencies : live_deps, install : false),

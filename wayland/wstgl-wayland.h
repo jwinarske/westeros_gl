@@ -82,6 +82,13 @@ bool WstGLPassthroughDmabuf(WstGLCtx* ctx, void* key, uint32_t format,
 // destroyed). Safe to call for an unknown key.
 void WstGLReleaseBridgedBuffer(WstGLCtx* ctx, void* key);
 
+// Release chaining (plan.md 3.5): fills `keys` (up to `maxKeys`) with the client
+// buffer keys whose bridged parent buffer the parent has released and that are
+// no longer the attached frame, and returns the count. The renderer module polls
+// this on its own thread and sends wl_buffer.release to those clients -- so a
+// passed-through buffer is not reused until the parent is done reading it.
+int WstGLDrainReleasedBuffers(WstGLCtx* ctx, void** keys, int maxKeys);
+
 // --- Tier 1 hole punch (plan.md 3.6) ----------------------------------------
 // Route a wl_vpc-style video dmabuf to a wl_subsurface placed below the
 // composite toplevel, positioned and scaled to the (x, y, width, height) rect.
