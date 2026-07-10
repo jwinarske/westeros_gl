@@ -109,3 +109,12 @@ executable('westeros-desktop',
   link_with    : westeros_gl,
   dependencies : [wl_client_dep, egl_dep, dl_dep],
   install      : true)
+
+# T-U04: WstGL API-surface contract (symbol completeness + pixmap not-supported
+# tolerance). Needs no compositor; runs under `meson test`.
+api_surface_test = executable('wstgl-api-surface-test',
+  'test-api-surface.cpp',
+  include_directories : include_directories('..'),
+  link_with    : westeros_gl,
+  install      : false)
+test('api-surface', api_surface_test)
