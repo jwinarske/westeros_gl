@@ -70,6 +70,22 @@ wcs_foreign_ifaces = custom_target('xdg-shell-protocol',
 # generated headers land in this target's build dir.
 wl_inc = [include_directories('..', '.'), wcs_fw_inc]
 
+# --- Westeros (for the renderer module D2 and the runner D4) -----------------
+# Both the real renderer module and the real runner need a Westeros checkout
+# (-Dwesteros_root): headers plus a built libwesteros_compositor under .libs/.
+# When absent, D2/D4 build as placeholders so the target set stays complete.
+westeros_root  = get_option('westeros_root')
+westeros_lib   = cc.find_library('westeros_compositor',
+  dirs : join_paths(meson.current_source_dir(), '..', westeros_root, '.libs'),
+  required : false)
+have_westeros  = westeros_root != '' and westeros_lib.found()
+if have_westeros
+  westeros_inc = include_directories(join_paths('..', westeros_root),
+    is_system : true)
+else
+  message('Westeros not found (-Dwesteros_root); D2/D4 build as placeholders')
+endif
+
 # Verify the generated bindings compile against the wl/ framework (RK-6: guards
 # the ArgType::NewId LP64 defect class -- absent in the pinned wcs, locked here).
 static_library('wcs-generated-check',
@@ -92,27 +108,29 @@ westeros_gl = shared_library('westeros_gl',
   install    : true)
 
 # D2: libwesteros_render_wcs.so -- renderer module loaded via
-# WstCompositorSetRendererModule (westeros-compositor.h:215-222).
-shared_library('westeros_render_wcs',
-  'westeros-render-wcs.cpp',
-  include_directories : wl_inc,
-  dependencies : [wl_client_dep, egl_dep, glesv2_dep, dl_dep],
-  install    : true)
+# WstCompositorSetRendererModule (westeros-compositor.h:215-222). The real module
+# delegates to the stock render-gl and overrides only the dmabuf negotiation,
+# answering from the provider's FormatTable; it needs the WstRenderer vtable from
+# westeros-render.h and resolves WstGLGetDmabufFormats from the provider.
+if have_westeros
+  shared_library('westeros_render_wcs',
+    'westeros-render-wcs.cpp',
+    include_directories : [wl_inc, westeros_inc],
+    link_with    : westeros_gl,
+    dependencies : [wl_client_dep, dl_dep],
+    install    : true)
+else
+  shared_library('westeros_render_wcs',
+    'westeros-render-wcs-stub.cpp',
+    install    : true)
+endif
 
 # D3: extension header (seat wiring, tier control, stats query).
 install_headers('wstgl-wayland.h')
 
-# D4: westeros-desktop runner binary. The real runner links libwesteros_compositor
-# from -Dwesteros_root; when that is unset or the library is not found, a
-# placeholder is built so the target stays present.
-westeros_root = get_option('westeros_root')
-westeros_lib = cc.find_library('westeros_compositor',
-  dirs : join_paths(meson.current_source_dir(), '..', westeros_root, '.libs'),
-  required : false)
-
-if westeros_root != '' and westeros_lib.found()
-  westeros_inc = include_directories(join_paths('..', westeros_root),
-    is_system : true)
+# D4: westeros-desktop runner binary. Real runner when Westeros is present, else
+# a placeholder (see the detection block above).
+if have_westeros
   executable('westeros-desktop',
     'westeros-desktop.cpp',
     include_directories : [wl_inc, westeros_inc],
@@ -120,7 +138,6 @@ if westeros_root != '' and westeros_lib.found()
     dependencies : [westeros_lib, wl_client_dep, egl_dep, dl_dep],
     install      : true)
 else
-  message('Westeros not found (-Dwesteros_root); building placeholder westeros-desktop')
   executable('westeros-desktop',
     'westeros-desktop-stub.cpp',
     install      : true)

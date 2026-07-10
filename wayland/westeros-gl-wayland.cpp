@@ -1247,8 +1247,19 @@ int WstGLGetStatsJson(WstGLCtx* ctx, char* buf, int bufLen) {
   return formatStatsJson(c, buf, bufLen);
 }
 
+// A null ctx means "the current context": the single-instance provider, so the
+// renderer module can query without holding a WstGLCtx handle. The context
+// outlives these queries in practice (they happen during active compositing,
+// well before WstGLTerm).
+static WstGLCtxImpl* resolveCtx(WstGLCtx* ctx) {
+  if (ctx)
+    return reinterpret_cast<WstGLCtxImpl*>(ctx);
+  std::lock_guard<std::mutex> g(g_ctxLock);
+  return g_ctx;
+}
+
 int WstGLGetDmabufFormats(WstGLCtx* ctx, const WstGLDmabufFormat** formats) {
-  auto* c = reinterpret_cast<WstGLCtxImpl*>(ctx);
+  WstGLCtxImpl* c = resolveCtx(ctx);
   if (!c)
     return 0;
   std::call_once(c->formatTableOnce, [c] { computeFormatTable(c); });
@@ -1258,7 +1269,7 @@ int WstGLGetDmabufFormats(WstGLCtx* ctx, const WstGLDmabufFormat** formats) {
 }
 
 uint64_t WstGLGetDmabufMainDevice(WstGLCtx* ctx) {
-  auto* c = reinterpret_cast<WstGLCtxImpl*>(ctx);
+  WstGLCtxImpl* c = resolveCtx(ctx);
   if (!c)
     return 0;
   std::lock_guard<std::mutex> lk(c->feedbackMutex);
