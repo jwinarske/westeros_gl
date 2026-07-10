@@ -67,14 +67,18 @@ extern "C" {
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cinttypes>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string_view>
 #include <thread>
@@ -85,6 +89,7 @@ namespace {
 // wcs emits each protocol's traits into its own <protocol>::client namespace;
 // pull in the interface traits this provider binds. The *_INTERFACE_VERSION
 // macros are plain #defines and need no using-declaration.
+using wayland::client::wl_callback_traits;
 using wayland::client::wl_compositor_traits;
 using wayland::client::wl_seat_traits;
 using wayland::client::wl_surface_traits;
@@ -95,6 +100,8 @@ using linux_dmabuf_v1::client::zwp_linux_dmabuf_v1_traits;
 using viewporter::client::wp_viewporter_traits;
 using xdg_decoration_unstable_v1::client::zxdg_decoration_manager_v1_traits;
 using xdg_decoration_unstable_v1::client::zxdg_toplevel_decoration_v1_traits;
+using presentation_time::client::wp_presentation_traits;
+using presentation_time::client::wp_presentation_feedback_traits;
 
 // Logging gated by WESTEROS_GL_DEBUG (integer level), matching the DRM
 // provider's convention so both backends share one debug switch.
@@ -127,6 +134,22 @@ struct BoundGlobal {
   explicit operator bool() const noexcept { return proxy != nullptr; }
 };
 
+// Frame-pacing and presentation-timing counters. Accumulated across the context
+// lifetime; all fields are atomic so the render thread (swap path) and the
+// dispatch thread (frame-callback / presentation-feedback events) update them
+// without a lock. Latency is commit -> turn-to-light on the presentation clock.
+struct PaceStats {
+  std::atomic<uint64_t> frames{0};        // eglSwapBuffers calls (composite frames)
+  std::atomic<uint64_t> paceWaits{0};     // swaps that had to wait for a callback
+  std::atomic<uint64_t> paceTimeouts{0};  // waits that hit the occlusion timeout
+  std::atomic<uint64_t> presented{0};     // frames the parent turned to light
+  std::atomic<uint64_t> discarded{0};     // frames the parent never showed
+  std::atomic<uint64_t> latencySumNs{0};  // sum of commit->present latencies
+  std::atomic<uint64_t> latencyLastNs{0};
+  std::atomic<uint64_t> latencyMaxNs{0};
+  std::atomic<uint32_t> refreshNs{0};     // last reported refresh interval
+};
+
 // Per-toplevel state; defined fully below. Held by pointer on the context.
 struct NativeWindow;
 
@@ -147,9 +170,19 @@ struct WstGLCtxImpl {
   BoundGlobal dmabuf;
   BoundGlobal viewporter;
   BoundGlobal decoration;
+  BoundGlobal presentation;  // wp_presentation (optional)
 
   // The parent's EGLDisplay, resolved lazily by the eglGetDisplay interposer.
   EGLDisplay eglDisplay = EGL_NO_DISPLAY;
+
+  // Presentation clock reported by wp_presentation (CLOCK_MONOTONIC until the
+  // clock_id event arrives). Read on the swap path when stamping commit time.
+  std::atomic<int> presentationClock{CLOCK_MONOTONIC};
+
+  // Frame timeout (occlusion heartbeat), from WSTGL_FRAME_TIMEOUT_MS.
+  int frameTimeoutMs = 150;
+
+  PaceStats stats;
 
   // Dispatch thread servicing `queue`.
   std::thread dispatchThread;
@@ -179,6 +212,12 @@ std::mutex g_shutdownLock;
 WstGLShutdownCallback g_shutdownCb = nullptr;
 void* g_shutdownData = nullptr;
 
+// SIGUSR2 stats dump (WSTGL_STATS_SIGUSR2). The handler only sets a flag and
+// nudges the dispatch thread's eventfd (both async-signal-safe); the dispatch
+// thread does the actual, non-async-safe formatting.
+std::atomic<bool> g_statsRequested{false};
+std::atomic<int> g_wakeFd{-1};
+
 // ── Native window (xdg_toplevel lifecycle) ──────────────────────────────────
 struct NativeWindow {
   WstGLCtxImpl* ctx = nullptr;
@@ -196,6 +235,27 @@ struct NativeWindow {
   std::condition_variable cv;
   bool configured = false;
   bool closed = false;
+
+  // ── Frame pacing ──────────────────────────────────────────────────────────
+  // paceMutex guards frameReady, frameCb, and the feedback pool below. The
+  // render thread waits on paceCv for the previous frame's wl_surface.frame
+  // callback; the dispatch thread signals it.
+  std::mutex paceMutex;
+  std::condition_variable paceCv;
+  bool frameReady = true;         // first frame proceeds immediately
+  wl_proxy* frameCb = nullptr;    // pending wl_callback for the current frame
+
+  // A bounded pool of in-flight wp_presentation_feedback objects, each holding
+  // the commit time it was armed at. Bounded so a slow/absent parent cannot
+  // grow it without limit and so teardown can reclaim every slot.
+  struct FeedbackSlot {
+    NativeWindow* win = nullptr;  // back-pointer for the dispatch-thread listener
+    wl_proxy* fb = nullptr;
+    uint64_t commitNs = 0;
+    bool inUse = false;
+  };
+  static constexpr size_t kMaxFeedback = 8;
+  std::array<FeedbackSlot, kMaxFeedback> feedback{};
 };
 
 constexpr uint32_t kDecoModeServerSide = 2;  // zxdg_toplevel_decoration_v1.mode
@@ -272,6 +332,24 @@ const GenericFn kDecorationListener[] = {
 // Send the destructor request for each live window proxy and free it. Call with
 // the dispatch thread quiesced: dispatchLock held, or the thread already joined.
 void teardownWindowProxies(NativeWindow* w) {
+  // Pacing objects first: the frame callback is a child of the surface and the
+  // feedbacks are children of wp_presentation. They have no destructor request,
+  // so wl_proxy_destroy is the right teardown.
+  {
+    std::lock_guard<std::mutex> lk(w->paceMutex);
+    if (w->frameCb) {
+      wl_proxy_destroy(w->frameCb);
+      w->frameCb = nullptr;
+    }
+    for (auto& slot : w->feedback) {
+      if (slot.fb) {
+        wl_proxy_destroy(slot.fb);
+        slot.fb = nullptr;
+      }
+      slot.inUse = false;
+    }
+  }
+
   auto destroy = [](wl_proxy*& p, uint32_t destroyOp) {
     if (p) {
       wl_proxy_marshal_flags(p, destroyOp, nullptr, wl_proxy_get_version(p),
@@ -283,6 +361,175 @@ void teardownWindowProxies(NativeWindow* w) {
   destroy(w->xdgToplevel, xdg_toplevel_traits::Op::Destroy);
   destroy(w->xdgSurface, xdg_surface_traits::Op::Destroy);
   destroy(w->surface, wl_surface_traits::Op::Destroy);
+}
+
+// ── Frame pacing + presentation timing ──────────────────────────────────────
+
+uint64_t nowNs(clockid_t clk) {
+  timespec ts{};
+  clock_gettime(clk, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
+         static_cast<uint64_t>(ts.tv_nsec);
+}
+
+// wl_callback.done for a wl_surface.frame callback: the parent is ready for the
+// next frame. Marks the window paceable and wakes the swap path.
+void onFrameDone(void* data, wl_proxy* cb, uint32_t /*time*/) {
+  auto* w = static_cast<NativeWindow*>(data);
+  {
+    std::lock_guard<std::mutex> lk(w->paceMutex);
+    w->frameReady = true;
+    if (w->frameCb == cb)
+      w->frameCb = nullptr;
+  }
+  w->paceCv.notify_all();
+  wl_proxy_destroy(cb);  // one-shot callback
+}
+const GenericFn kFrameListener[] = {reinterpret_cast<GenericFn>(onFrameDone)};
+
+// Request a wl_surface.frame callback for the commit about to happen. Render
+// thread, paceMutex held; the request rides the renderer's next commit. A stale
+// callback (previous frame never presented, e.g. occluded) is dropped first.
+void armFrameCallbackLocked(NativeWindow* w) {
+  if (w->frameCb) {
+    wl_proxy_destroy(w->frameCb);
+    w->frameCb = nullptr;
+  }
+  wl_proxy* cb = wl_proxy_marshal_flags(
+      w->surface, wl_surface_traits::Op::Frame, &wl_callback_traits::wl_iface(),
+      wl_proxy_get_version(w->surface), 0, nullptr);
+  if (cb) {
+    wl_proxy_add_listener(cb, (void (**)(void))kFrameListener, w);
+    w->frameCb = cb;
+  }
+}
+
+// wp_presentation_feedback terminal handling: free the slot and destroy the
+// feedback proxy.
+void feedbackDone(NativeWindow::FeedbackSlot* slot) {
+  std::lock_guard<std::mutex> lk(slot->win->paceMutex);
+  if (slot->fb) {
+    wl_proxy_destroy(slot->fb);
+    slot->fb = nullptr;
+  }
+  slot->inUse = false;
+}
+void onFbSyncOutput(void* /*data*/, wl_proxy*, wl_proxy* /*output*/) {}
+void onFbPresented(void* data, wl_proxy*, uint32_t tvSecHi, uint32_t tvSecLo,
+                   uint32_t tvNsec, uint32_t refresh, uint32_t /*seqHi*/,
+                   uint32_t /*seqLo*/, uint32_t /*flags*/) {
+  auto* slot = static_cast<NativeWindow::FeedbackSlot*>(data);
+  PaceStats& s = slot->win->ctx->stats;
+  const uint64_t presentNs =
+      ((static_cast<uint64_t>(tvSecHi) << 32) | tvSecLo) * 1000000000ull + tvNsec;
+  if (presentNs >= slot->commitNs) {
+    const uint64_t lat = presentNs - slot->commitNs;
+    s.latencyLastNs.store(lat, std::memory_order_relaxed);
+    s.latencySumNs.fetch_add(lat, std::memory_order_relaxed);
+    uint64_t prevMax = s.latencyMaxNs.load(std::memory_order_relaxed);
+    while (lat > prevMax && !s.latencyMaxNs.compare_exchange_weak(
+                                prevMax, lat, std::memory_order_relaxed)) {
+    }
+  }
+  if (refresh)
+    s.refreshNs.store(refresh, std::memory_order_relaxed);
+  s.presented.fetch_add(1, std::memory_order_relaxed);
+  feedbackDone(slot);
+}
+void onFbDiscarded(void* data, wl_proxy*) {
+  auto* slot = static_cast<NativeWindow::FeedbackSlot*>(data);
+  slot->win->ctx->stats.discarded.fetch_add(1, std::memory_order_relaxed);
+  feedbackDone(slot);
+}
+const GenericFn kFeedbackListener[] = {
+    reinterpret_cast<GenericFn>(onFbSyncOutput),
+    reinterpret_cast<GenericFn>(onFbPresented),
+    reinterpret_cast<GenericFn>(onFbDiscarded)};
+
+// Arm one wp_presentation_feedback for the commit about to happen. No-op if the
+// parent has no wp_presentation or the pool is full. Render thread, paceMutex
+// held.
+void armPresentationFeedbackLocked(NativeWindow* w, WstGLCtxImpl* c,
+                                   uint64_t commitNs) {
+  if (!c->presentation.proxy)
+    return;
+  for (auto& slot : w->feedback) {
+    if (slot.inUse)
+      continue;
+    wl_proxy* fb = wl_proxy_marshal_flags(
+        c->presentation.proxy, wp_presentation_traits::Op::Feedback,
+        &wp_presentation_feedback_traits::wl_iface(),
+        wl_proxy_get_version(c->presentation.proxy), 0, w->surface, nullptr);
+    if (!fb)
+      return;
+    slot.win = w;
+    slot.fb = fb;
+    slot.commitNs = commitNs;
+    slot.inUse = true;
+    wl_proxy_add_listener(fb, (void (**)(void))kFeedbackListener, &slot);
+    return;
+  }
+  // Pool full: skip feedback for this frame rather than block or allocate.
+}
+
+// wp_presentation.clock_id -> the clock the parent stamps presentation times in.
+void onPresentationClockId(void* data, wl_proxy*, uint32_t clkId) {
+  static_cast<WstGLCtxImpl*>(data)->presentationClock.store(
+      static_cast<int>(clkId), std::memory_order_relaxed);
+}
+const GenericFn kPresentationListener[] = {
+    reinterpret_cast<GenericFn>(onPresentationClockId)};
+
+// Format stats as one-line JSON into buf; returns the byte length needed
+// (including the NUL), so callers can size a buffer.
+int formatStatsJson(WstGLCtxImpl* c, char* buf, int bufLen) {
+  const PaceStats& s = c->stats;
+  const uint64_t presented = s.presented.load(std::memory_order_relaxed);
+  const uint64_t sumNs = s.latencySumNs.load(std::memory_order_relaxed);
+  const double meanMs = presented ? static_cast<double>(sumNs) / presented / 1e6 : 0.0;
+  const double lastMs = s.latencyLastNs.load(std::memory_order_relaxed) / 1e6;
+  const double maxMs = s.latencyMaxNs.load(std::memory_order_relaxed) / 1e6;
+  const uint32_t refreshNs = s.refreshNs.load(std::memory_order_relaxed);
+  const double hz = refreshNs ? 1e9 / refreshNs : 0.0;
+  char tmp[512];
+  const int n = snprintf(
+      tmp, sizeof tmp,
+      "{\"frames\":%" PRIu64 ",\"pace_waits\":%" PRIu64 ",\"pace_timeouts\":%"
+      PRIu64 ",\"presented\":%" PRIu64 ",\"discarded\":%" PRIu64
+      ",\"latency_ms\":{\"mean\":%.3f,\"last\":%.3f,\"max\":%.3f}"
+      ",\"refresh_hz\":%.2f}",
+      s.frames.load(std::memory_order_relaxed),
+      s.paceWaits.load(std::memory_order_relaxed),
+      s.paceTimeouts.load(std::memory_order_relaxed), presented,
+      s.discarded.load(std::memory_order_relaxed), meanMs, lastMs, maxMs, hz);
+  if (buf && bufLen > 0) {
+    const int copy = (n + 1) < bufLen ? (n + 1) : bufLen;
+    memcpy(buf, tmp, static_cast<size_t>(copy));
+    buf[copy - 1] = '\0';
+  }
+  return n + 1;
+}
+
+// On a SIGUSR2-driven request, dump stats from the dispatch thread (safe: not in
+// signal context).
+void maybeDumpStats(WstGLCtxImpl* c) {
+  if (g_statsRequested.exchange(false, std::memory_order_relaxed)) {
+    char buf[512];
+    formatStatsJson(c, buf, sizeof buf);
+    fprintf(stderr, "westeros-gl(wl): stats %s\n", buf);
+  }
+}
+
+// SIGUSR2 handler: async-signal-safe only. Flag the request and nudge the
+// dispatch thread's eventfd so it wakes and formats the dump.
+void onStatsSignal(int /*sig*/) {
+  g_statsRequested.store(true, std::memory_order_relaxed);
+  const int fd = g_wakeFd.load(std::memory_order_relaxed);
+  if (fd >= 0) {
+    const uint64_t one = 1;
+    const ssize_t r = write(fd, &one, sizeof one);
+    (void)r;
+  }
 }
 
 // ── Dispatch thread ─────────────────────────────────────────────────────────
@@ -326,6 +573,7 @@ void dispatchThreadMain(WstGLCtxImpl* c) {
     if (n < 0) {
       if (errno == EINTR) {
         wl_display_cancel_read(dpy);
+        maybeDumpStats(c);
         continue;
       }
       WGL_ERR("poll failed: %s", strerror(errno));
@@ -334,12 +582,14 @@ void dispatchThreadMain(WstGLCtxImpl* c) {
       return;
     }
 
-    // Shutdown wake: drain the eventfd, cancel the armed read, re-check running.
+    // Wake from the eventfd: shutdown request or a SIGUSR2 stats nudge. Drain
+    // it, cancel the armed read, service stats, then re-check running.
     if (pfds[1].revents & POLLIN) {
       uint64_t v;
       while (read(c->wakeFd, &v, sizeof v) == sizeof v) {
       }
       wl_display_cancel_read(dpy);
+      maybeDumpStats(c);
       continue;
     }
 
@@ -416,6 +666,13 @@ void onGlobal(WstGLCtxImpl* c,
   else if (iface == zxdg_decoration_manager_v1_traits::interface_name)
     c->decoration = bindGlobal<zxdg_decoration_manager_v1_traits>(
         reg, name, version, ZXDG_DECORATION_MANAGER_V1_INTERFACE_VERSION);
+  else if (iface == wp_presentation_traits::interface_name) {
+    c->presentation = bindGlobal<wp_presentation_traits>(
+        reg, name, version, WP_PRESENTATION_INTERFACE_VERSION);
+    if (c->presentation.proxy)
+      wl_proxy_add_listener(c->presentation.proxy,
+                            (void (**)(void))kPresentationListener, c);
+  }
   // Unknown globals are ignored.
 }
 
@@ -528,7 +785,22 @@ WstGLCtx* WstGLInit(void) {
     return nullptr;
   }
 
+  if (const char* to = getenv("WSTGL_FRAME_TIMEOUT_MS"); to && to[0]) {
+    const int t = atoi(to);
+    if (t > 0)
+      c->frameTimeoutMs = t;
+  }
+
+  // Publish the wake fd and install the SIGUSR2 stats dumper (default on).
+  g_wakeFd.store(c->wakeFd, std::memory_order_release);
+  if (const char* e = getenv("WSTGL_STATS_SIGUSR2"); !e || strcmp(e, "0") != 0) {
+    struct sigaction sa {};
+    sa.sa_handler = onStatsSignal;
+    sigaction(SIGUSR2, &sa, nullptr);
+  }
+
   if (!setupRegistry(c)) {
+    g_wakeFd.store(-1, std::memory_order_release);
     close(c->wakeFd);
     c->registry.Reset();
     wl_event_queue_destroy(c->queue);
@@ -575,10 +847,12 @@ void WstGLTerm(WstGLCtx* ctx) {
   destroyProxy(c->dmabuf);
   destroyProxy(c->viewporter);
   destroyProxy(c->decoration);
+  destroyProxy(c->presentation);
 
   wl_display_flush(c->display.Get());  // push destructor requests to the parent
   c->registry.Reset();  // before disconnect: touches display internals
 
+  g_wakeFd.store(-1, std::memory_order_release);  // stop the signal handler
   if (c->wakeFd >= 0)
     close(c->wakeFd);
   if (c->queue)
@@ -759,16 +1033,14 @@ void WstGLSetTierMax(WstGLCtx*, int /*tierMax*/) {
   // Tier control lands with the renderer module; no-op in the provider core.
 }
 
-int WstGLGetStatsJson(WstGLCtx*, char* buf, int bufLen) {
-  // Stats surface lands later; emit an empty object so callers get valid JSON.
-  static const char kEmpty[] = "{}";
-  const int need = static_cast<int>(sizeof(kEmpty));  // includes NUL
-  if (buf && bufLen > 0) {
-    const int n = bufLen < need ? bufLen : need;
-    memcpy(buf, kEmpty, static_cast<size_t>(n));
-    buf[n - 1] = '\0';
+int WstGLGetStatsJson(WstGLCtx* ctx, char* buf, int bufLen) {
+  auto* c = reinterpret_cast<WstGLCtxImpl*>(ctx);
+  if (!c) {
+    if (buf && bufLen > 0)
+      buf[0] = '\0';
+    return 1;
   }
-  return need;
+  return formatStatsJson(c, buf, bufLen);
 }
 
 // ==========================================================================
@@ -813,9 +1085,43 @@ EGLBoolean eglSwapInterval(EGLDisplay dpy, EGLint interval) {
 EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
   static auto real = reinterpret_cast<EGLBoolean (*)(EGLDisplay, EGLSurface)>(
       dlsym(RTLD_NEXT, "eglSwapBuffers"));
-  // Frame pacing and the Tier 2 direct-attach skip hook arrive later; for now
-  // pass through to Mesa's wayland-egl swap (attach + commit on our wl_surface).
-  return real ? real(dpy, surface) : EGL_FALSE;
+  if (!real)
+    return EGL_FALSE;
+
+  // g_ctxLock spans the body for lifetime safety (WstGLTerm clears g_ctx/window
+  // under it); the dispatch thread never takes it, so the frame callback that
+  // ends our pace wait is still delivered while we hold it.
+  std::unique_lock<std::mutex> g(g_ctxLock);
+  WstGLCtxImpl* c = g_ctx;
+  NativeWindow* w = c ? c->window : nullptr;
+  if (!c || !w || !w->surface) {
+    g.unlock();
+    return real(dpy, surface);  // nothing to pace against yet
+  }
+
+  {
+    std::unique_lock<std::mutex> lk(w->paceMutex);
+    // Pace on the previous commit's frame callback; on occlusion the callback
+    // never comes, so time out and proceed (~1/timeout Hz heartbeat) instead of
+    // stalling the render thread and, with it, Westeros client dispatch.
+    if (!w->frameReady) {
+      c->stats.paceWaits.fetch_add(1, std::memory_order_relaxed);
+      if (!w->paceCv.wait_for(lk, std::chrono::milliseconds(c->frameTimeoutMs),
+                              [w] { return w->frameReady; }))
+        c->stats.paceTimeouts.fetch_add(1, std::memory_order_relaxed);
+    }
+    w->frameReady = false;
+    // Arm the frame callback and (if bound) presentation feedback BEFORE Mesa
+    // commits, so both ride the same commit.
+    armFrameCallbackLocked(w);
+    const uint64_t commitNs =
+        nowNs(c->presentationClock.load(std::memory_order_relaxed));
+    armPresentationFeedbackLocked(w, c, commitNs);
+  }
+
+  const EGLBoolean ok = real(dpy, surface);
+  c->stats.frames.fetch_add(1, std::memory_order_relaxed);
+  return ok;
 }
 
 }  // extern "C"
