@@ -73,6 +73,7 @@ extern "C" {
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <poll.h>
 #include <unistd.h>
 
@@ -93,6 +94,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <mutex>
 #include <string_view>
 #include <thread>
@@ -127,10 +129,14 @@ using linux_drm_syncobj_v1::client::wp_linux_drm_syncobj_surface_v1_traits;
 using linux_drm_syncobj_v1::client::wp_linux_drm_syncobj_timeline_v1_traits;
 
 // Logging gated by WESTEROS_GL_DEBUG (integer level), matching the DRM
-// provider's convention so both backends share one debug switch.
+// provider's convention so both backends share one debug switch. Read once and
+// cached -- this is expanded on hot paths and must not hit getenv per frame.
 int logLevel() {
-  const char* e = getenv("WESTEROS_GL_DEBUG");
-  return e ? atoi(e) : 0;
+  static const int lvl = [] {
+    const char* e = getenv("WESTEROS_GL_DEBUG");
+    return e ? atoi(e) : 0;
+  }();
+  return lvl;
 }
 
 #define WGL_LOG(lvl, ...)                              \
@@ -188,6 +194,15 @@ struct DmabufFeedback {
   bool done = false;
 };
 
+// An immutable, self-contained snapshot of the seeded FormatTable. `formats`
+// holds the public records; each record's `modifiers` pointer aims into the
+// matching `mods` entry, which lives in the same snapshot -- so the whole thing
+// travels by shared_ptr and a reader holding one keeps the modifier arrays alive.
+struct FormatSnapshot {
+  std::vector<WstGLDmabufFormat> formats;
+  std::vector<std::vector<uint64_t>> mods;
+};
+
 // Per-toplevel state; defined fully below. Held by pointer on the context.
 struct NativeWindow;
 
@@ -235,8 +250,13 @@ struct WstGLCtxImpl {
   wl_proxy* dmabufFeedback = nullptr;
   DmabufFeedback feedback;
   std::mutex feedbackMutex;
-  std::vector<WstGLDmabufFormat> formatTable;
-  std::vector<std::vector<uint64_t>> formatTableMods;  // backing for modifier lists
+  // The FormatTable is published as an immutable snapshot behind a shared_ptr:
+  // queries (client thread) and scanout checks (render thread) both read it
+  // while the dispatch thread may trigger a rebuild. A rebuild swaps in a new
+  // snapshot under formatMutex; readers that hold a shared_ptr keep their
+  // snapshot alive, so no reader ever observes a freed table.
+  std::shared_ptr<const FormatSnapshot> formatSnapshot;
+  std::mutex formatMutex;
   // Rebuilt on first query and whenever feedback changes (per-surface feedback,
   // hotplug re-issue). Set from the dispatch thread; consumed on the query path.
   std::atomic<bool> formatTableDirty{true};
@@ -250,14 +270,23 @@ struct WstGLCtxImpl {
   std::map<wl_proxy*, void*> parentToKey;
   std::vector<void*> releasedKeys;
   void* lastAttachedKey = nullptr;
+  // The parent's wl_buffer.release is one-shot, so a release that arrives while
+  // its key is still the attached frame cannot be dropped -- it is remembered
+  // here and moved to releasedKeys once the key stops being lastAttachedKey.
+  std::set<void*> deferredReleaseKeys;
   std::mutex bridgeMutex;
 
-  // Explicit sync (plan 3.9): a render node and two drm syncobj timelines
+  // Explicit sync: a render node and two drm syncobj timelines
   // (acquire = client writes done, release = parent read done), created lazily
   // when wp_linux_drm_syncobj_manager_v1 is present. Render-thread only.
   int drmFd = -1;
   uint32_t acquireSyncobj = 0;
   uint32_t releaseSyncobj = 0;
+  // Reusable scratch binary syncobjs for sync_file <-> timeline-point marshalling
+  // (import and export are sequential on the render thread), so the per-frame
+  // path does not create/destroy a kernel object each time.
+  uint32_t scratchImport = 0;
+  uint32_t scratchExport = 0;
   uint64_t syncPoint = 0;
 
   // Dispatch thread servicing `queue`.
@@ -269,8 +298,10 @@ struct WstGLCtxImpl {
   // dispatch. The dispatch thread holds it only around dispatch_queue_pending.
   std::mutex dispatchLock;
 
-  // Single nested toplevel. Lifetime guarded by g_ctxLock.
-  NativeWindow* window = nullptr;
+  // Single nested toplevel. The shared_ptr is (re)assigned only under g_ctxLock;
+  // operations copy it under g_ctxLock so an in-flight call keeps the window
+  // alive across a concurrent teardown (see NativeWindow::opMutex).
+  std::shared_ptr<NativeWindow> window;
 };
 
 namespace {
@@ -311,10 +342,23 @@ void fireShutdown(WstGLShutdownReason reason) {
 // thread does the actual, non-async-safe formatting.
 std::atomic<bool> g_statsRequested{false};
 std::atomic<int> g_wakeFd{-1};
+bool g_statsHandlerInstalled = false;  // g_ctxLock held on read/write
 
 // ── Native window (xdg_toplevel lifecycle) ──────────────────────────────────
 struct NativeWindow {
   WstGLCtxImpl* ctx = nullptr;
+
+  // Serializes render-thread operations on this window (swap, passthrough,
+  // video) against teardown. Teardown takes opMutex, sets torndown, then
+  // destroys the proxies; an operation takes opMutex and bails if torndown, so
+  // it never marshals on a destroyed proxy. Held together with the context's
+  // shared_ptr to the window, this makes an in-flight operation safe even if the
+  // window is destroyed concurrently. Order: opMutex is taken WITHOUT g_ctxLock
+  // held (operations copy the window shared_ptr under g_ctxLock, release it, then
+  // take opMutex), so g_ctxLock and opMutex never nest.
+  std::mutex opMutex;
+  bool torndown = false;
+
   wl_proxy* surface = nullptr;       // wl_surface
   wl_proxy* xdgSurface = nullptr;    // xdg_surface
   wl_proxy* xdgToplevel = nullptr;   // xdg_toplevel
@@ -677,6 +721,24 @@ constexpr size_t kFormatTableEntry = 16;  // format(4) + pad(4) + modifier(8)
 // tranches referencing indices into it, each with a target device and flags.
 void onDmabufFormatTable(void* data, wl_proxy*, int32_t fd, uint32_t size) {
   auto* c = static_cast<WstGLCtxImpl*>(data);
+  // The parent is the trust boundary here: clamp the advertised size to the
+  // actual file length before mapping, so a bogus (too-large) size cannot make
+  // the reads below fault past the end of the mapping (SIGBUS) or read out of
+  // bounds. Require a non-empty, whole number of entries.
+  struct stat stbuf;
+  if (fstat(fd, &stbuf) != 0 || stbuf.st_size <= 0) {
+    WGL_ERR("dmabuf format_table fstat failed: %s", strerror(errno));
+    close(fd);
+    return;
+  }
+  if (static_cast<uintmax_t>(size) > static_cast<uintmax_t>(stbuf.st_size))
+    size = static_cast<uint32_t>(stbuf.st_size);
+  size -= size % kFormatTableEntry;  // drop any partial trailing entry
+  if (size == 0) {
+    WGL_ERR("dmabuf format_table empty or malformed");
+    close(fd);
+    return;
+  }
   void* m = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
   close(fd);
   if (m == MAP_FAILED) {
@@ -772,30 +834,33 @@ void setupDmabufFeedback(WstGLCtxImpl* c) {
 // its EGL modifiers with the parent's accepted modifiers, ordering scanout-
 // eligible modifiers first. Requires an initialized EGLDisplay, so it runs on
 // the first query (by which point the renderer has called eglInitialize).
-void computeFormatTable(WstGLCtxImpl* c) {
+// Returns a fresh snapshot, or nullptr if the table cannot be built yet (no EGL
+// display / missing extension) so the caller can leave the dirty flag set and
+// retry -- the FormatTable must not latch empty just because the first query
+// beat eglInitialize.
+std::shared_ptr<const FormatSnapshot> computeFormatTable(WstGLCtxImpl* c) {
   const EGLDisplay dpy = c->eglDisplay;
   if (dpy == EGL_NO_DISPLAY)
-    return;
+    return nullptr;
   auto queryFormats = reinterpret_cast<PFNEGLQUERYDMABUFFORMATSEXTPROC>(
       eglGetProcAddress("eglQueryDmaBufFormatsEXT"));
   auto queryMods = reinterpret_cast<PFNEGLQUERYDMABUFMODIFIERSEXTPROC>(
       eglGetProcAddress("eglQueryDmaBufModifiersEXT"));
   if (!queryFormats || !queryMods) {
     WGL_ERR("EGL_EXT_image_dma_buf_import_modifiers unavailable");
-    return;
+    return nullptr;
   }
 
   EGLint nFormats = 0;
   if (!queryFormats(dpy, 0, nullptr, &nFormats) || nFormats <= 0)
-    return;
+    return nullptr;
   std::vector<EGLint> formats(static_cast<size_t>(nFormats));
   queryFormats(dpy, nFormats, formats.data(), &nFormats);
 
+  auto snap = std::make_shared<FormatSnapshot>();
+  snap->formats.reserve(formats.size());
+  snap->mods.reserve(formats.size());  // stable backing (no realloc)
   std::lock_guard<std::mutex> lk(c->feedbackMutex);
-  c->formatTable.clear();       // rebuild from scratch (feedback may have changed)
-  c->formatTableMods.clear();
-  c->formatTable.reserve(formats.size());
-  c->formatTableMods.reserve(formats.size());  // stable backing (no realloc)
   for (const EGLint fmt : formats) {
     const auto pit = c->feedback.all.find(static_cast<uint32_t>(fmt));
     if (pit == c->feedback.all.end())
@@ -832,14 +897,29 @@ void computeFormatTable(WstGLCtxImpl* c) {
     std::vector<uint64_t> ordered = std::move(scanoutFirst);
     const int scanoutCount = static_cast<int>(ordered.size());
     ordered.insert(ordered.end(), rest.begin(), rest.end());
-    c->formatTableMods.push_back(std::move(ordered));
-    c->formatTable.push_back(WstGLDmabufFormat{
-        static_cast<uint32_t>(fmt), c->formatTableMods.back().data(),
-        static_cast<int>(c->formatTableMods.back().size()),
-        scanoutCount > 0 ? 1 : 0});
+    snap->mods.push_back(std::move(ordered));
+    snap->formats.push_back(WstGLDmabufFormat{
+        static_cast<uint32_t>(fmt), snap->mods.back().data(),
+        static_cast<int>(snap->mods.back().size()), scanoutCount > 0 ? 1 : 0});
   }
   WGL_LOG(1, "FormatTable seeded: %zu formats (parent main_device %" PRIu64 ")",
-          c->formatTable.size(), c->feedback.mainDevice);
+          snap->formats.size(), c->feedback.mainDevice);
+  return snap;
+}
+
+// Return the current FormatTable snapshot, rebuilding it first if the parent's
+// feedback changed. If a rebuild is due but cannot complete yet (EGL not up),
+// the dirty flag is left set so the next call retries instead of caching an
+// empty table. The returned shared_ptr keeps the snapshot alive for the caller.
+std::shared_ptr<const FormatSnapshot> currentFormatSnapshot(WstGLCtxImpl* c) {
+  std::lock_guard<std::mutex> lk(c->formatMutex);
+  if (c->formatTableDirty.exchange(false, std::memory_order_acquire)) {
+    if (auto fresh = computeFormatTable(c))
+      c->formatSnapshot = std::move(fresh);
+    else
+      c->formatTableDirty.store(true, std::memory_order_release);  // retry later
+  }
+  return c->formatSnapshot;
 }
 
 // ── BufferBridge + Tier 2 passthrough ──────────────────────────────────────
@@ -857,6 +937,21 @@ void onBridgedBufferRelease(void* data, wl_proxy* buffer) {
   void* key = it->second;
   if (key != c->lastAttachedKey)
     c->releasedKeys.push_back(key);
+  else
+    c->deferredReleaseKeys.insert(key);  // still attached; hand back once it isn't
+}
+
+// The attached frame changed to `key`. Any earlier attached key whose parent
+// release we deferred can now be chained back to its client. Call with
+// bridgeMutex held, before updating lastAttachedKey.
+void promoteDeferredReleaseLocked(WstGLCtxImpl* c, void* key) {
+  if (c->lastAttachedKey == key)
+    return;
+  const auto it = c->deferredReleaseKeys.find(c->lastAttachedKey);
+  if (it != c->deferredReleaseKeys.end()) {
+    c->releasedKeys.push_back(*it);
+    c->deferredReleaseKeys.erase(it);
+  }
 }
 const GenericFn kBridgedBufferListener[] = {
     reinterpret_cast<GenericFn>(onBridgedBufferRelease)};
@@ -910,8 +1005,13 @@ wl_proxy* bridgeCreateParentBuffer(WstGLCtxImpl* c, uint32_t format,
 bool explicitSyncEnabled(WstGLCtxImpl* c) {
   if (!c->drmSyncobj.proxy)
     return false;
-  const char* e = getenv("WSTGL_EXPLICIT_SYNC");
-  return !e || strcmp(e, "0") != 0;  // default on when the manager is present
+  // Cache the env toggle: this is checked once per video frame. Default on when
+  // the manager is present.
+  static const bool envOn = [] {
+    const char* e = getenv("WSTGL_EXPLICIT_SYNC");
+    return !e || strcmp(e, "0") != 0;
+  }();
+  return envOn;
 }
 
 // Lazily open a render node, create the acquire/release syncobj timelines, and
@@ -925,7 +1025,15 @@ bool ensureExplicitSync(WstGLCtxImpl* c, NativeWindow* w, wl_proxy* target) {
     if (c->drmFd < 0)
       return false;
     if (drmSyncobjCreate(c->drmFd, 0, &c->acquireSyncobj) != 0 ||
-        drmSyncobjCreate(c->drmFd, 0, &c->releaseSyncobj) != 0) {
+        drmSyncobjCreate(c->drmFd, 0, &c->releaseSyncobj) != 0 ||
+        drmSyncobjCreate(c->drmFd, 0, &c->scratchImport) != 0 ||
+        drmSyncobjCreate(c->drmFd, 0, &c->scratchExport) != 0) {
+      if (c->acquireSyncobj) drmSyncobjDestroy(c->drmFd, c->acquireSyncobj);
+      if (c->releaseSyncobj) drmSyncobjDestroy(c->drmFd, c->releaseSyncobj);
+      if (c->scratchImport) drmSyncobjDestroy(c->drmFd, c->scratchImport);
+      if (c->scratchExport) drmSyncobjDestroy(c->drmFd, c->scratchExport);
+      c->acquireSyncobj = c->releaseSyncobj = 0;
+      c->scratchImport = c->scratchExport = 0;
       close(c->drmFd);
       c->drmFd = -1;
       return false;
@@ -974,27 +1082,25 @@ void importDmabufFence(int dmabufFd, uint32_t syncFlags, int syncFileFd) {
   ioctl(dmabufFd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &req);
 }
 
-// Materialize a sync_file at `handle`'s timeline `point` (via a scratch binary
-// syncobj), or set the point from one.
+// Materialize a sync_file at `handle`'s timeline `point` (via a reusable scratch
+// binary syncobj), or set the point from one. Import overwrites the scratch
+// fence each call, so no reset is needed between frames.
 bool timelinePointFromSyncFile(WstGLCtxImpl* c, uint32_t handle, uint64_t point,
                                int syncFile) {
-  uint32_t tmp = 0;
-  if (drmSyncobjCreate(c->drmFd, 0, &tmp) != 0)
+  const uint32_t tmp = c->scratchImport;
+  if (!tmp)
     return false;
-  const bool ok = drmSyncobjImportSyncFile(c->drmFd, tmp, syncFile) == 0 &&
-                  drmSyncobjTransfer(c->drmFd, handle, point, tmp, 0, 0) == 0;
-  drmSyncobjDestroy(c->drmFd, tmp);
-  return ok;
+  return drmSyncobjImportSyncFile(c->drmFd, tmp, syncFile) == 0 &&
+         drmSyncobjTransfer(c->drmFd, handle, point, tmp, 0, 0) == 0;
 }
 int syncFileFromTimelinePoint(WstGLCtxImpl* c, uint32_t handle, uint64_t point) {
-  uint32_t tmp = 0;
-  if (drmSyncobjCreate(c->drmFd, 0, &tmp) != 0)
+  const uint32_t tmp = c->scratchExport;
+  if (!tmp)
     return -1;
   int sf = -1;
   if (drmSyncobjTransfer(c->drmFd, tmp, 0, handle, point, 0) != 0 ||
       drmSyncobjExportSyncFile(c->drmFd, tmp, &sf) != 0)
     sf = -1;
-  drmSyncobjDestroy(c->drmFd, tmp);
   return sf;
 }
 
@@ -1081,6 +1187,11 @@ void dispatchThreadMain(WstGLCtxImpl* c) {
       WGL_ERR("flush failed: %s", strerror(errno));
       wl_display_cancel_read(dpy);
       c->running.store(false, std::memory_order_release);
+      // A write-side break is the parent going away; notify like the read paths
+      // so the runner exits instead of spinning on a dead connection.
+      fireShutdown(wl_display_get_error(dpy) == EPROTO
+                       ? WSTGL_SHUTDOWN_PROTOCOL_ERROR
+                       : WSTGL_SHUTDOWN_PARENT_EOF);
       return;
     }
 
@@ -1333,9 +1444,16 @@ WstGLCtx* WstGLInit(void) {
     struct sigaction sa {};
     sa.sa_handler = onStatsSignal;
     sigaction(SIGUSR2, &sa, nullptr);
+    g_statsHandlerInstalled = true;
   }
 
   if (!setupRegistry(c)) {
+    if (g_statsHandlerInstalled) {
+      struct sigaction sa {};
+      sa.sa_handler = SIG_DFL;
+      sigaction(SIGUSR2, &sa, nullptr);
+      g_statsHandlerInstalled = false;
+    }
     g_wakeFd.store(-1, std::memory_order_release);
     close(c->wakeFd);
     c->registry.Reset();
@@ -1368,13 +1486,18 @@ void WstGLTerm(WstGLCtx* ctx) {
     c->dispatchThread.join();
   }
 
-  // Thread is joined: window teardown needs no dispatchLock.
-  if (c->window) {
-    if (c->window->eglWindow)
-      wl_egl_window_destroy(c->window->eglWindow);
-    teardownWindowProxies(c->window);
-    delete c->window;
-    c->window = nullptr;
+  // Thread is joined: window teardown needs no dispatchLock. Detach and hold a
+  // ref, then take opMutex + mark torndown so any in-flight render-thread
+  // operation bails instead of touching freed proxies (the shared_ptr keeps the
+  // struct alive until that operation releases opMutex).
+  std::shared_ptr<NativeWindow> w = std::move(c->window);
+  c->window = nullptr;
+  if (w) {
+    std::lock_guard<std::mutex> op(w->opMutex);
+    w->torndown = true;
+    if (w->eglWindow)
+      wl_egl_window_destroy(w->eglWindow);
+    teardownWindowProxies(w.get());
   }
 
   // Explicit-sync render node + syncobjs.
@@ -1383,6 +1506,10 @@ void WstGLTerm(WstGLCtx* ctx) {
       drmSyncobjDestroy(c->drmFd, c->acquireSyncobj);
     if (c->releaseSyncobj)
       drmSyncobjDestroy(c->drmFd, c->releaseSyncobj);
+    if (c->scratchImport)
+      drmSyncobjDestroy(c->drmFd, c->scratchImport);
+    if (c->scratchExport)
+      drmSyncobjDestroy(c->drmFd, c->scratchExport);
     close(c->drmFd);
     c->drmFd = -1;
   }
@@ -1393,6 +1520,7 @@ void WstGLTerm(WstGLCtx* ctx) {
   c->bridgeCache.clear();
   c->parentToKey.clear();
   c->releasedKeys.clear();
+  c->deferredReleaseKeys.clear();
   c->lastAttachedKey = nullptr;
 
   if (c->dmabufFeedback) {
@@ -1412,6 +1540,16 @@ void WstGLTerm(WstGLCtx* ctx) {
   wl_display_flush(c->display.Get());  // push destructor requests to the parent
   c->registry.Reset();  // before disconnect: touches display internals
 
+  // Restore the default SIGUSR2 disposition BEFORE invalidating/closing the wake
+  // fd, so the handler can no longer be entered and race the close (a stale fd
+  // number could otherwise be reused and written to). WstGLTerm has already
+  // joined the dispatch thread, so nothing else consumes the fd.
+  if (g_statsHandlerInstalled) {
+    struct sigaction sa {};
+    sa.sa_handler = SIG_DFL;
+    sigaction(SIGUSR2, &sa, nullptr);
+    g_statsHandlerInstalled = false;
+  }
   g_wakeFd.store(-1, std::memory_order_release);  // stop the signal handler
   if (c->wakeFd >= 0)
     close(c->wakeFd);
@@ -1546,7 +1684,7 @@ void* WstGLCreateNativeWindow(WstGLCtx* ctx, int /*x*/, int /*y*/, int width,
 
   {
     std::lock_guard<std::mutex> g(g_ctxLock);
-    c->window = w;  // single toplevel
+    c->window = std::shared_ptr<NativeWindow>(w);  // single toplevel
   }
 
   // Ask the parent for per-surface dmabuf feedback: for a scanout-candidate
@@ -1575,27 +1713,37 @@ void WstGLDestroyNativeWindow(WstGLCtx* ctx, void* nativeWindow) {
   if (!c || !nativeWindow)
     return;
 
-  std::lock_guard<std::mutex> g(g_ctxLock);
-  NativeWindow* w = c->window;
-  if (!w || w->eglWindow != nativeWindow) {
-    WGL_LOG(1, "DestroyNativeWindow: unknown window %p", nativeWindow);
-    return;
+  // Detach the window from the context under g_ctxLock so no new operation can
+  // pick it up, keeping our own ref so the struct stays alive through teardown.
+  std::shared_ptr<NativeWindow> w;
+  {
+    std::lock_guard<std::mutex> g(g_ctxLock);
+    if (!c->window || c->window->eglWindow != nativeWindow) {
+      WGL_LOG(1, "DestroyNativeWindow: unknown window %p", nativeWindow);
+      return;
+    }
+    w = std::move(c->window);
+    c->window = nullptr;
   }
 
-  // Mesa's wl_egl_window is client-side; the wl proxies are torn down while the
-  // dispatch thread is quiesced.
-  wl_egl_window_destroy(w->eglWindow);
-  w->eglWindow = nullptr;
+  // Take opMutex and mark torndown before destroying any proxy, so an in-flight
+  // render-thread operation either finishes first or bails on the flag rather
+  // than marshalling on a freed proxy. Mesa's wl_egl_window is client-side; the
+  // wl proxies are torn down while the dispatch thread is quiesced.
+  std::lock_guard<std::mutex> op(w->opMutex);
+  w->torndown = true;
+  if (w->eglWindow) {
+    wl_egl_window_destroy(w->eglWindow);
+    w->eglWindow = nullptr;
+  }
   {
     std::lock_guard<std::mutex> d(c->dispatchLock);
-    teardownWindowProxies(w);
+    teardownWindowProxies(w.get());
   }
   wl_display_flush(c->display.Get());
-  c->window = nullptr;
-  delete w;
 }
 
-// Pixmap path is not supported on the Wayland backend (N3); render-gl callers
+// Pixmap path is not supported on the Wayland backend; render-gl callers
 // tolerate false/0 and fall back.
 bool WstGLGetNativePixmap(WstGLCtx*, void*, void**) { return false; }
 void WstGLGetNativePixmapDimensions(WstGLCtx*, void*, int*, int*) {}
@@ -1646,15 +1794,38 @@ static WstGLCtxImpl* resolveCtx(WstGLCtx* ctx) {
   return g_ctx;
 }
 
-int WstGLGetDmabufFormats(WstGLCtx* ctx, const WstGLDmabufFormat** formats) {
+// A ref-counted handle to the current toplevel, taken under g_ctxLock so a
+// concurrent teardown cannot free it while the caller uses it. The caller then
+// takes the window's opMutex and re-checks torndown before touching its proxies.
+static std::shared_ptr<NativeWindow> lockedWindow(WstGLCtxImpl* c) {
+  std::lock_guard<std::mutex> g(g_ctxLock);
+  return c ? c->window : nullptr;
+}
+
+WstGLDmabufFormatsHandle WstGLAcquireDmabufFormats(
+    WstGLCtx* ctx, const WstGLDmabufFormat** formats, int* count) {
+  if (formats)
+    *formats = nullptr;
+  if (count)
+    *count = 0;
   WstGLCtxImpl* c = resolveCtx(ctx);
   if (!c)
-    return 0;
-  if (c->formatTableDirty.exchange(false, std::memory_order_acquire))
-    computeFormatTable(c);
+    return nullptr;
+  std::shared_ptr<const FormatSnapshot> snap = currentFormatSnapshot(c);
+  if (!snap || snap->formats.empty())
+    return nullptr;
   if (formats)
-    *formats = c->formatTable.data();
-  return static_cast<int>(c->formatTable.size());
+    *formats = snap->formats.data();
+  if (count)
+    *count = static_cast<int>(snap->formats.size());
+  // Hand the caller an owning reference; the snapshot stays alive until release,
+  // even if the table is rebuilt on another thread meanwhile.
+  return reinterpret_cast<WstGLDmabufFormatsHandle>(
+      new std::shared_ptr<const FormatSnapshot>(std::move(snap)));
+}
+
+void WstGLReleaseDmabufFormats(WstGLDmabufFormatsHandle handle) {
+  delete reinterpret_cast<std::shared_ptr<const FormatSnapshot>*>(handle);
 }
 
 uint64_t WstGLGetDmabufMainDevice(WstGLCtx* ctx) {
@@ -1672,12 +1843,11 @@ bool WstGLPassthroughDmabuf(WstGLCtx* ctx, void* key, uint32_t format,
   WstGLCtxImpl* c = resolveCtx(ctx);
   if (!c || !c->dmabuf.proxy || planeCount <= 0)
     return false;
-  NativeWindow* win = nullptr;
-  {
-    std::lock_guard<std::mutex> g(g_ctxLock);
-    win = c->window;
-  }
+  std::shared_ptr<NativeWindow> win = lockedWindow(c);
   if (!win)
+    return false;
+  std::lock_guard<std::mutex> op(win->opMutex);
+  if (win->torndown)
     return false;
 
   wl_proxy* buf = nullptr;
@@ -1694,8 +1864,10 @@ bool WstGLPassthroughDmabuf(WstGLCtx* ctx, void* key, uint32_t format,
         c->parentToKey[buf] = key;
       }
     }
-    if (buf)
+    if (buf) {
+      promoteDeferredReleaseLocked(c, key);
       c->lastAttachedKey = key;  // this frame's buffer is the attached one
+    }
   }
   if (!buf)
     return false;
@@ -1720,6 +1892,7 @@ void WstGLReleaseBridgedBuffer(WstGLCtx* ctx, void* key) {
   }
   if (c->lastAttachedKey == key)
     c->lastAttachedKey = nullptr;
+  c->deferredReleaseKeys.erase(key);
   c->releasedKeys.erase(
       std::remove(c->releasedKeys.begin(), c->releasedKeys.end(), key),
       c->releasedKeys.end());
@@ -1746,12 +1919,12 @@ bool WstGLSetVideoSurface(WstGLCtx* ctx, void* key, int x, int y, int width,
   WstGLCtxImpl* c = resolveCtx(ctx);
   if (!c || !c->subcompositor.proxy || !c->dmabuf.proxy || planeCount <= 0)
     return false;
-  NativeWindow* w = nullptr;
-  {
-    std::lock_guard<std::mutex> g(g_ctxLock);
-    w = c->window;
-  }
-  if (!w || !w->surface)
+  std::shared_ptr<NativeWindow> win = lockedWindow(c);
+  if (!win)
+    return false;
+  std::lock_guard<std::mutex> op(win->opMutex);
+  NativeWindow* w = win.get();
+  if (w->torndown || !w->surface)
     return false;
 
   // Lazily create the video surface + a subsurface placed below the composite.
@@ -1799,8 +1972,10 @@ bool WstGLSetVideoSurface(WstGLCtx* ctx, void* key, int x, int y, int width,
         c->parentToKey[buf] = key;
       }
     }
-    if (buf)
+    if (buf) {
+      promoteDeferredReleaseLocked(c, key);
       c->lastAttachedKey = key;
+    }
   }
   if (!buf)
     return false;
@@ -1835,12 +2010,12 @@ void WstGLHideVideoSurface(WstGLCtx* ctx) {
   WstGLCtxImpl* c = resolveCtx(ctx);
   if (!c)
     return;
-  NativeWindow* w = nullptr;
-  {
-    std::lock_guard<std::mutex> g(g_ctxLock);
-    w = c->window;
-  }
-  if (!w || !w->videoSurface)
+  std::shared_ptr<NativeWindow> win = lockedWindow(c);
+  if (!win)
+    return;
+  std::lock_guard<std::mutex> op(win->opMutex);
+  NativeWindow* w = win.get();
+  if (w->torndown || !w->videoSurface)
     return;
   // Detach: attach a null buffer and commit. The subsurface stays (Draining)
   // for quick reuse; the composite may fill the hole again.
@@ -1865,7 +2040,7 @@ bool WstGLGetPendingResize(WstGLCtx* ctx, int* width, int* height) {
 }
 
 // ==========================================================================
-// EGL interposers (§3.2). Real symbols resolved via RTLD_NEXT; the renderer
+// EGL interposers. Real symbols resolved via RTLD_NEXT; the renderer
 // links -lwesteros_gl before -lEGL so these shadow the real entry points.
 // ==========================================================================
 
@@ -1874,7 +2049,7 @@ EGLDisplay eglGetDisplay(EGLNativeDisplayType display_id) {
       dlsym(RTLD_NEXT, "eglGetDisplay"));
 
   std::lock_guard<std::mutex> g(g_ctxLock);
-  // Redirect Westeros's eglGetDisplay(EGL_DEFAULT_DISPLAY) (R1) onto the parent
+  // Redirect Westeros's eglGetDisplay(EGL_DEFAULT_DISPLAY) onto the parent
   // Wayland connection so Mesa's wayland-egl platform drives our toplevel.
   if (g_ctx && display_id == EGL_DEFAULT_DISPLAY) {
     auto getPlatform = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(
@@ -1883,6 +2058,9 @@ EGLDisplay eglGetDisplay(EGLNativeDisplayType display_id) {
       EGLDisplay d = getPlatform(EGL_PLATFORM_WAYLAND_KHR, g_ctx->display.Get(),
                                  nullptr);
       g_ctx->eglDisplay = d;
+      // The FormatTable needs this display to build; a query that ran before now
+      // could not complete, so force a rebuild on the next one.
+      g_ctx->formatTableDirty.store(true, std::memory_order_release);
       WGL_LOG(1, "eglGetDisplay -> wayland platform display %p",
               static_cast<void*>(d));
       return d;
@@ -1909,16 +2087,27 @@ EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
   if (!real)
     return EGL_FALSE;
 
-  // g_ctxLock spans the body for lifetime safety (WstGLTerm clears g_ctx/window
-  // under it); the dispatch thread never takes it, so the frame callback that
-  // ends our pace wait is still delivered while we hold it.
-  std::unique_lock<std::mutex> g(g_ctxLock);
-  WstGLCtxImpl* c = g_ctx;
-  NativeWindow* w = c ? c->window : nullptr;
-  if (!c || !w || !w->surface) {
-    g.unlock();
-    return real(dpy, surface);  // nothing to pace against yet
+  // Take a ref-counted handle to the window under g_ctxLock, then release
+  // g_ctxLock immediately so the pace wait and the real swap below do NOT hold
+  // it -- an occluded frame must not block client-thread dmabuf negotiation
+  // (which only takes g_ctxLock briefly). The window's opMutex, held across the
+  // rest of the body, provides lifetime safety instead: teardown takes it before
+  // freeing the proxies, and the shared_ptr keeps the struct alive meanwhile.
+  WstGLCtxImpl* c = nullptr;
+  std::shared_ptr<NativeWindow> win;
+  {
+    std::lock_guard<std::mutex> g(g_ctxLock);
+    c = g_ctx;
+    if (c)
+      win = c->window;
   }
+  if (!c || !win)
+    return real(dpy, surface);  // nothing to pace against yet
+
+  std::lock_guard<std::mutex> op(win->opMutex);
+  NativeWindow* w = win.get();
+  if (w->torndown || !w->surface)
+    return real(dpy, surface);
 
   wl_proxy* passthrough = nullptr;
   int passW = 0, passH = 0;

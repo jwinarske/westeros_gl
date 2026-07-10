@@ -17,7 +17,8 @@ int main() {
   CHECK(eglInitialize(dpy, nullptr, nullptr) == EGL_TRUE, "eglInitialize");
 
   const WstGLDmabufFormat* formats = nullptr;
-  const int n = WstGLGetDmabufFormats(c, &formats);
+  int n = 0;
+  WstGLDmabufFormatsHandle h = WstGLAcquireDmabufFormats(c, &formats, &n);
   const uint64_t dev = WstGLGetDmabufMainDevice(c);
   std::printf("format-table: %d formats, main_device 0x%llx\n", n,
               static_cast<unsigned long long>(dev));
@@ -30,6 +31,7 @@ int main() {
   }
   CHECK(anyMods, "modifiers survive the parent-and-EGL intersection");
 
+  WstGLReleaseDmabufFormats(h);
   eglTerminate(dpy);
   WstGLTerm(c);
   return 0;

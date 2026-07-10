@@ -21,7 +21,7 @@
 // All surface management and compositing remain render-gl's -- unpatched and
 // unforked. The client LDB accessors (WstLDBBufferGet*) are resolved at runtime
 // from the already-loaded compositor, so the module links nothing extra.
-#include "wstgl-wayland.h"      // WstGLGetDmabufFormats, WstGLPassthroughDmabuf
+#include "wstgl-wayland.h"      // WstGLAcquireDmabufFormats, WstGLPassthroughDmabuf
 #include "scene_classifier.hpp"
 
 #include "westeros-render.h"  // WstRenderer vtable, RENDERER_MODULE_INIT
@@ -110,8 +110,10 @@ bool tier2Enabled() {
 // ── Negotiation seeding overrides (answer from the FormatTable) ───────────────
 void wcsQueryDmabufFormats(WstRenderer* r, int** formats, int* numFormats) {
   const WstGLDmabufFormat* ft = nullptr;
-  const int n = WstGLGetDmabufFormats(nullptr, &ft);
+  int n = 0;
+  WstGLDmabufFormatsHandle h = WstGLAcquireDmabufFormats(nullptr, &ft, &n);
   if (n <= 0) {
+    WstGLReleaseDmabufFormats(h);
     if (g_glFormats) g_glFormats(r, formats, numFormats);
     else { *formats = nullptr; *numFormats = 0; }
     return;
@@ -120,12 +122,14 @@ void wcsQueryDmabufFormats(WstRenderer* r, int** formats, int* numFormats) {
   for (int i = 0; i < n; ++i) out[i] = static_cast<int>(ft[i].format);
   *formats = out;
   *numFormats = n;
+  WstGLReleaseDmabufFormats(h);
 }
 
 void wcsQueryDmabufModifiers(WstRenderer* r, int format, uint64_t** modifiers,
                              int* numModifiers) {
   const WstGLDmabufFormat* ft = nullptr;
-  const int n = WstGLGetDmabufFormats(nullptr, &ft);
+  int n = 0;
+  WstGLDmabufFormatsHandle h = WstGLAcquireDmabufFormats(nullptr, &ft, &n);
   for (int i = 0; i < n; ++i) {
     if (static_cast<int>(ft[i].format) == format) {
       const int m = ft[i].modifierCount;
@@ -133,9 +137,11 @@ void wcsQueryDmabufModifiers(WstRenderer* r, int format, uint64_t** modifiers,
       memcpy(out, ft[i].modifiers, sizeof(uint64_t) * static_cast<size_t>(m));
       *modifiers = out;
       *numModifiers = m;
+      WstGLReleaseDmabufFormats(h);
       return;
     }
   }
+  WstGLReleaseDmabufFormats(h);
   if (g_glModifiers) { g_glModifiers(r, format, modifiers, numModifiers); return; }
   *modifiers = nullptr;
   *numModifiers = 0;
@@ -144,15 +150,20 @@ void wcsQueryDmabufModifiers(WstRenderer* r, int format, uint64_t** modifiers,
 // Is (format, modifier) scanout-eligible per the seeded FormatTable?
 bool formatScanoutEligible(uint32_t format, uint64_t modifier) {
   const WstGLDmabufFormat* ft = nullptr;
-  const int n = WstGLGetDmabufFormats(nullptr, &ft);
-  for (int i = 0; i < n; ++i) {
+  int n = 0;
+  WstGLDmabufFormatsHandle h = WstGLAcquireDmabufFormats(nullptr, &ft, &n);
+  bool eligible = false;
+  for (int i = 0; i < n && !eligible; ++i) {
     if (ft[i].format == format && ft[i].scanout) {
       for (int j = 0; j < ft[i].modifierCount; ++j)
-        if (ft[i].modifiers[j] == modifier)
-          return true;
+        if (ft[i].modifiers[j] == modifier) {
+          eligible = true;
+          break;
+        }
     }
   }
-  return false;
+  WstGLReleaseDmabufFormats(h);
+  return eligible;
 }
 
 // ── Scene-tracking overrides: record state, then delegate to render-gl ────────

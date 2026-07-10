@@ -58,10 +58,23 @@ typedef struct {
   int scanout;                // 1 if any modifier is scanout-eligible upstream
 } WstGLDmabufFormat;
 
-// Fills *formats with the context-owned FormatTable and returns its length.
-// Computed on first call (requires the renderer's EGLDisplay to be initialized)
-// and cached until WstGLTerm. Returns 0 if the backend has no dmabuf support.
-int WstGLGetDmabufFormats(WstGLCtx* ctx, const WstGLDmabufFormat** formats);
+// A borrowed view of the FormatTable, valid until released. The table is
+// computed on first use (requires the renderer's EGLDisplay to be initialized)
+// and recomputed when the parent's feedback changes; it may be rebuilt on
+// another thread, so a caller must hold a handle for as long as it reads
+// *formats -- the handle pins that snapshot so a concurrent rebuild cannot free
+// it.
+typedef struct WstGLDmabufFormatsImpl* WstGLDmabufFormatsHandle;
+
+// Acquire the current FormatTable. Sets *formats/*count to the snapshot and
+// returns an opaque handle that keeps it alive; the pointers stay valid until
+// WstGLReleaseDmabufFormats(handle). Returns NULL (with *count 0) if the backend
+// has no dmabuf support or the table is not ready yet.
+WstGLDmabufFormatsHandle WstGLAcquireDmabufFormats(
+    WstGLCtx* ctx, const WstGLDmabufFormat** formats, int* count);
+
+// Release a handle from WstGLAcquireDmabufFormats. Safe to call with NULL.
+void WstGLReleaseDmabufFormats(WstGLDmabufFormatsHandle handle);
 
 // The parent's main render device (a dev_t) from dmabuf feedback, or 0 if the
 // parent reported none (e.g. no linux-dmabuf v4 feedback).

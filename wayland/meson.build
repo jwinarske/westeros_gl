@@ -112,7 +112,7 @@ westeros_gl = shared_library('westeros_gl',
 # WstCompositorSetRendererModule (westeros-compositor.h:215-222). The real module
 # delegates to the stock render-gl and overrides only the dmabuf negotiation,
 # answering from the provider's FormatTable; it needs the WstRenderer vtable from
-# westeros-render.h and resolves WstGLGetDmabufFormats from the provider.
+# westeros-render.h and resolves WstGLAcquireDmabufFormats from the provider.
 if have_westeros
   shared_library('westeros_render_wcs',
     'westeros-render-wcs.cpp',
