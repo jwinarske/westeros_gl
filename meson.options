@@ -1,5 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
+option('provider',
+  type        : 'combo',
+  choices     : ['drm', 'wayland'],
+  value       : 'drm',
+  description  : 'WstGL provider implementation: drm = DRM master/GBM/KMS scanout; wayland = pure-Wayland nested (xdg_toplevel, dmabuf passthrough)')
+
 option('drm_cxx_root',
   type        : 'string',
   value       : '/mnt/raid10/workspace-automation/app/drm-cxx/builddir',
-  description  : 'Path to a drm-cxx build dir (contains the drm-cxx/ header symlink and src/libdrm-cxx.so)')
+  description  : 'DRM backend only: path to a drm-cxx build dir (contains the drm-cxx/ header symlink and src/libdrm-cxx.so)')
+
+option('wcs_root',
+  type        : 'string',
+  value       : '',
+  description  : 'Wayland backend only: path to a wayland-cxx-scanner build/install providing generated client protocol bindings (empty until P0.2 wires generation)')
