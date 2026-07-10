@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-project('westeros-gl', ['cpp'],
+project('westeros-gl', ['cpp', 'c'],
   version : '0.0.0',
   # C++23 so drm-cxx's expected/span adapters alias std:: (no tl/tcb fallback).
+  # C is only used by the wayland provider to compile wayland-scanner private-code.
   default_options : ['cpp_std=c++23', 'warning_level=2'])
 
 cc = meson.get_compiler('cpp')

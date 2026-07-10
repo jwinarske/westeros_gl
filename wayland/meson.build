@@ -14,6 +14,16 @@ glesv2_dep    = dependency('glesv2',         required : true)
 # The scanner tool and header-only wl/ framework come from -Dwcs_root; the XML
 # comes from the installed wayland-protocols (+ core wayland.xml). Bindings are
 # generated into the build tree, not vendored, so they track the pinned wcs.
+#
+# Generated WITH --emit-interface-tables: each header defines wl_iface() and its
+# own namespaced wl_interface tables (ODR-safe, header-only), so binding via the
+# traits requires no hand-written table definitions. A protocol's own interfaces
+# are self-contained; references to a FOREIGN interface are emitted as the global
+# C symbol (e.g. xdg-decoration's table references xdg_toplevel_interface). Core
+# wl_* globals come from libwayland-client; the one non-core foreign symbol,
+# xdg_toplevel_interface, is supplied by a wayland-scanner private-code source for
+# xdg-shell (below). The compile-check is a static library, so it tolerates that
+# unresolved symbol; only the shared provider needs it linked.
 wcs_root      = get_option('wcs_root')
 wcs_scanner   = find_program(
   join_paths(wcs_root, 'build', 'src', 'wayland-cxx-scanner'),
@@ -21,15 +31,17 @@ wcs_scanner   = find_program(
   required : true)
 wcs_fw_inc    = include_directories(join_paths(wcs_root, 'include'), is_system : true)
 
+wl_scanner    = find_program('wayland-scanner', required : true)
 wl_protos_dep = dependency('wayland-protocols', required : true)
 wp_dir        = wl_protos_dep.get_variable(pkgconfig : 'pkgdatadir')
 wl_core_dir   = dependency('wayland-scanner', required : true).get_variable(
   pkgconfig : 'pkgdatadir')
+xdg_shell_xml = join_paths(wp_dir, 'stable/xdg-shell/xdg-shell.xml')
 
 # name -> XML source. wl_core is wl_compositor/surface/subsurface/seat/etc.
 wcs_protocols = [
   ['wayland',            join_paths(wl_core_dir, 'wayland.xml')],
-  ['xdg-shell',          join_paths(wp_dir, 'stable/xdg-shell/xdg-shell.xml')],
+  ['xdg-shell',          xdg_shell_xml],
   ['xdg-decoration',     join_paths(wp_dir, 'unstable/xdg-decoration/xdg-decoration-unstable-v1.xml')],
   ['viewporter',         join_paths(wp_dir, 'stable/viewporter/viewporter.xml')],
   ['fractional-scale',   join_paths(wp_dir, 'staging/fractional-scale/fractional-scale-v1.xml')],
@@ -46,6 +58,14 @@ foreach p : wcs_protocols
                '--emit-interface-tables', '@INPUT@', '@OUTPUT@'])
 endforeach
 
+# Foreign global interface symbols the wcs tables reference across protocols.
+# wayland-scanner private-code defines the C xdg_*_interface tables (notably
+# xdg_toplevel_interface, referenced by xdg-decoration); linked into the provider.
+wcs_foreign_ifaces = custom_target('xdg-shell-protocol',
+  input   : xdg_shell_xml,
+  output  : 'xdg-shell-protocol.c',
+  command : [wl_scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+
 # westeros-gl.h lives at the repo root; wstgl-wayland.h (D3) lives here; the
 # generated headers land in this target's build dir.
 wl_inc = [include_directories('..', '.'), wcs_fw_inc]
@@ -61,8 +81,10 @@ static_library('wcs-generated-check',
   install : false)
 
 # D1: libwesteros_gl.so -- Wayland provider (same soname as the DRM backend).
+# The generated bindings are listed as sources so meson generates them first and
+# adds their build dir to the include path.
 westeros_gl = shared_library('westeros_gl',
-  'westeros-gl-wayland.cpp',
+  'westeros-gl-wayland.cpp', wcs_generated, wcs_foreign_ifaces,
   version    : '0.0.0',
   soversion  : '0',
   include_directories : wl_inc,
