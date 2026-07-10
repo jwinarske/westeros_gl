@@ -1,7 +1,14 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # westeros-gl
 
-A standalone **DRM/KMS graphics backend for the [Westeros](https://github.com/rdkcentral/westeros) Wayland compositor**, implemented on top of [drm-cxx](../drm-cxx). It is the `libwesteros_gl.so` that lets Westeros act as **DRM master** on `/dev/dri/cardN` and put pixels on a real display.
+A standalone **graphics backend for the [Westeros](https://github.com/rdkcentral/westeros) Wayland compositor** — the `libwesteros_gl.so` that Westeros's GL renderer draws through. Two interchangeable providers share one `westeros-gl.h` ABI and soname, selected at build time with `-Dprovider`:
+
+| `-Dprovider` | Backend | Doc |
+|---|---|---|
+| `drm` *(default)* | Westeros as **DRM master** on `/dev/dri/cardN` (libdrm/GBM/EGL via [drm-cxx](../drm-cxx)) | this file |
+| `wayland` | Westeros **nested as an `xdg_toplevel`** inside a desktop session, with zero-copy dmabuf passthrough | [`WAYLAND.md`](WAYLAND.md) |
+
+The rest of this file documents the **DRM** backend.
 
 ---
 

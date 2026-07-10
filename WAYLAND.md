@@ -1,0 +1,223 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+# westeros-gl — Wayland nested backend
+
+Run an **unpatched Westeros compositor as an ordinary Wayland client** — an
+`xdg_toplevel` — inside a desktop session (Mutter, KWin, Sway/wlroots). No X11,
+no DRM master, no SoC layer. Client buffers reach the host with as little copying
+as the scene allows: a single GL composite pass by default, and direct dmabuf
+passthrough or a video subsurface when the scene qualifies.
+
+This is the `-Dprovider=wayland` build of the repo. The DRM/KMS backend
+(`-Dprovider=drm`, the default) is documented in [`README.md`](README.md); both
+implement the same `westeros-gl.h` C ABI and produce the same
+`libwesteros_gl.so.0` soname — they are mutually exclusive at runtime.
+
+---
+
+## What it is
+
+Westeros's GL renderer does its own EGL and calls a small `WstGL*` API plus
+`eglGetDisplay(EGL_DEFAULT_DISPLAY)`. On the DRM backend those resolve to a KMS
+scanout. Here they resolve to a **connection to the parent compositor**: the
+renderer draws into a `wl_egl_window` backed by the parent, and the composite
+output is mapped as a toplevel. Nothing in Westeros is patched — its render-gl
+module is reused as-is.
+
+Deliverables:
+
+| | Artifact | Role |
+|---|---|---|
+| D1 | `libwesteros_gl.so` | Wayland WstGL provider + EGL shadow symbols |
+| D2 | `libwesteros_render_wcs.so` | renderer module: dmabuf seeding + Tier 1/2 policy |
+| D3 | `wstgl-wayland.h` | C extension API (shutdown, tiers, stats, passthrough) |
+| D4 | `westeros-desktop` | runner: creates the `WstCompositor`, wires config |
+
+Client bindings are generated from Wayland XML by
+[`wayland-cxx-scanner`](../wayland-cxx-scanner) (wcs) at build time.
+
+---
+
+## Architecture
+
+```
+┌───────────────────────────── westeros-desktop process ─────────────────────────────┐
+│                                                                                     │
+│  WstCompositor (server display "westeros-0", ENABLE_LDBPROTOCOL)                     │
+│    └── libwesteros_render_wcs.so  (renderer module, D2)                             │
+│          ├── delegates all compositing to stock libwesteros_render_gl              │
+│          ├── answers client dmabuf queries from the FormatTable (seeding)          │
+│          └── SceneClassifier → Tier 2 passthrough / Tier 1 hole punch decisions    │
+│                                                                                     │
+│  libwesteros_gl.so  (provider, D1)                                                  │
+│    ├── one parent wl_display connection, private wl_event_queue                     │
+│    ├── binds xdg_wm_base / wl_compositor / wl_seat / zwp_linux_dmabuf_v1 /          │
+│    │        wp_viewporter / wl_subcompositor / wp_presentation / decoration         │
+│    ├── EGL shadows: eglGetDisplay → parent, eglSwapInterval → 0, eglSwapBuffers     │
+│    ├── FormatTable (parent dmabuf feedback ∩ local EGL import caps)                 │
+│    ├── BufferBridge (client dmabuf planes → parent wl_buffer)                       │
+│    └── dispatch thread ("wstgl-parent", prepare_read pattern)                       │
+│                                                                                     │
+└──────────────┬──────────────────────────────────────────────────────────────────────┘
+               │ wl_surface + xdg_toplevel     (Tier 0 composite / Tier 2 attach)
+               │ wl_subsurface place_below      (Tier 1 video, alpha-0 hole)
+        Parent compositor (Mutter / KWin / Sway)
+```
+
+### Connection & threading
+
+One parent `wl_display` connection is owned by the provider (created in
+`WstGLInit`). The registry — and every global bound from it — lives on a
+**private `wl_event_queue`**, so provider dispatch never contends with Mesa's
+wayland-egl (which uses its own internal queue) on the default queue. A dedicated
+`wstgl-parent` thread services the private queue with the multi-thread-safe
+`prepare_read_queue` / `read_events` cycle, woken for shutdown by an eventfd and
+joined before the display is disconnected.
+
+### EGL shadow symbols
+
+The renderer links `-lwesteros_gl` before `-lEGL`, so these shadow the real
+entry points (resolved via `dlsym(RTLD_NEXT, …)`):
+
+- **`eglGetDisplay(EGL_DEFAULT_DISPLAY)`** → `eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, parent)`.
+- **`eglSwapInterval`** → forced to 0 (frame pacing is ours; never block in Mesa).
+- **`eglSwapBuffers`** → frame-callback pacing gate; passes through to Mesa's swap
+  (Tier 0) or is skipped in favor of a direct attach (Tier 2).
+
+### Tiers
+
+| Tier | Scene | Path |
+|---|---|---|
+| **0** composite | anything | render-gl draws the scene into the `wl_egl_window`; `eglSwapBuffers` commits it to the toplevel |
+| **1** hole punch | a `wl_vpc` video surface | video dmabuf → `wl_subsurface` placed **below** the toplevel; the GL pass punches an alpha-0 hole so it shows through |
+| **2** passthrough | one opaque fullscreen dmabuf surface, scanout-eligible modifier, untransformed | the client dmabuf is attached **directly** to the toplevel, skipping the GL composite; the parent can scan it out |
+
+Tier 2 is chosen by the `SceneClassifier` (in the renderer module) after
+`WSTGL_PROMOTE_FRAMES` consecutive qualifying frames, and demotes immediately on
+the first disqualifying frame.
+
+### dmabuf negotiation seeding
+
+So client allocations are passthrough-eligible from the first commit, the
+provider builds a **FormatTable** = intersection( parent dmabuf feedback, local
+`eglQueryDmaBufFormats/ModifiersEXT` ), scanout-eligible modifiers first. The
+renderer module answers client `zwp_linux_dmabuf_v1` format/modifier queries from
+it. The parent's render device is exposed via `WstGLGetDmabufMainDevice`.
+
+### Frame pacing & presentation timing
+
+`eglSwapBuffers` gates each swap on the previous commit's `wl_surface.frame`
+callback, so the renderer produces at most one frame per host refresh (no wasted
+GPU work, low latency). On occlusion the wait times out after
+`WSTGL_FRAME_TIMEOUT_MS` and proceeds — a heartbeat, not a stall. When the host
+offers `wp_presentation`, real commit-to-light latency and the refresh interval
+are recorded and exposed through `WstGLGetStatsJson` / `SIGUSR2`.
+
+---
+
+## Build
+
+```bash
+meson setup build -Dprovider=wayland \
+  -Dwcs_root=/path/to/wayland-cxx-scanner \
+  -Dwesteros_root=/path/to/westeros            # optional: enables D2/D4
+meson compile -C build
+meson test    -C build                         # unit tests (api-surface, scene-classifier)
+```
+
+`-Dwcs_root` must point at a `wayland-cxx-scanner` checkout (the tool under
+`build/src/` and the header-only `wl/` framework under `include/`). Without
+`-Dwesteros_root` (or if `libwesteros_compositor` isn't found there), the
+renderer module and runner build as placeholders so the build stays green.
+
+Westeros must be compiled with `ENABLE_LDBPROTOCOL` and the embedded platform
+path (its `libwesteros_render_gl.so` then has undefined `WstGL*` / `eglGetDisplay`
+symbols that this provider resolves at load time).
+
+---
+
+## Run
+
+```bash
+./run-westeros-desktop.sh            # 1280x720 on $WAYLAND_DISPLAY
+./run-westeros-desktop.sh 960 540
+```
+
+The script `LD_PRELOAD`s the provider (so render-gl's `WstGL*`/`eglGetDisplay`
+resolve to it) and sets `LD_LIBRARY_PATH` for Westeros's renderer module. Clients
+then connect with `WAYLAND_DISPLAY=westeros-0`.
+
+### Configuration (environment)
+
+| Var | Default | Meaning |
+|---|---|---|
+| `WSTGL_PARENT_DISPLAY` | `$WAYLAND_DISPLAY` | parent socket |
+| `WSTGL_TITLE` | `Westeros` | toplevel title |
+| `WSTGL_CONFIGURE_TIMEOUT_MS` | `2000` | wait for the first xdg configure |
+| `WSTGL_FRAME_TIMEOUT_MS` | `150` | occlusion heartbeat |
+| `WSTGL_TIER_MAX` | `2` | 0 = composite only, 1 = +hole punch, 2 = +passthrough |
+| `WSTGL_PROMOTE_FRAMES` | `3` | Tier 2 promotion hysteresis |
+| `WSTGL_STATS_SIGUSR2` | on | dump JSON stats to stderr on `SIGUSR2` |
+| `WESTEROS_GL_DEBUG` | `0` | provider log verbosity |
+| `WSTGL_RENDERER_MODULE` | `libwesteros_render_gl.so.0.0.0` | renderer the runner loads |
+| `WSTGL_DISPLAY_NAME` / `WSTGL_OUTPUT_WIDTH` / `_HEIGHT` / `WSTGL_FRAMERATE` | `westeros-0` / `1280` / `720` / — | runner output config |
+
+### Exit codes (supervisor contract, N-06)
+
+| Code | Cause |
+|---|---|
+| 0 | signal, or the parent closed the toplevel |
+| 69 | parent connection lost |
+| 75 | parent raised a protocol error |
+| 70 | compositor create / configure / start failure |
+
+---
+
+## Testing & verification
+
+Unit tests run under `meson test`:
+
+- **api-surface** (T-U04) — the provider exports exactly the `WstGL*` symbols the
+  renderer references; the pixmap path reports unsupported without crashing.
+- **scene-classifier** (T-U13) — the Tier 2 predicate and promotion/demotion
+  hysteresis.
+
+The graphics paths are verified against a live host compositor (see the commit
+history): 60 GL frames rendered into the nested toplevel; frame pacing capped at
+the measured refresh with per-frame presentation latency; the FormatTable seeded
+as a real parent∩EGL intersection; the renderer module advertising it to clients;
+Tier 2 passthrough and Tier 1 hole-punch each verified with a synthetic GBM
+dmabuf presented to light; a 40-cycle soak holding the descriptor count flat; and
+parent-death detected as `PARENT_EOF` against a minimal mock compositor.
+
+### Known limitation (why some paths are verified synthetically)
+
+No client on a stock desktop both **maps on Westeros** and **produces a dmabuf**:
+clients that produce dmabuf (`weston-simple-dmabuf-egl`) need xdg-shell, which
+Westeros does not offer (it ships `wl_simple_shell`); clients that use
+`wl_simple_shell` via Mesa wayland-egl cannot acquire a render device — Westeros
+LDB is **v3** with no feedback-v4 `main_device` and no `wl_drm` here — and fall
+back to software/SHM. So a *hardware* dmabuf nested client, and therefore the
+live Tier 2 / Tier 1 client-driven paths, cannot be exercised on an unpatched
+Westeros; the mechanisms and the classifier are each verified independently
+instead. Unblocking needs Westeros to gain xdg-shell or a feedback-v4 patch (both
+upstream, out of scope here). See `plan.md` §1.4.
+
+---
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `westeros-gl.h` | shared `WstGL*` C ABI (both backends) |
+| `wayland/westeros-gl-wayland.cpp` | provider: connection, xdg lifecycle, EGL shadows, pacing, FormatTable, BufferBridge, tiers |
+| `wayland/wstgl-wayland.h` | Wayland-backend C extension API (D3) |
+| `wayland/westeros-render-wcs.cpp` | renderer module: seeding + SceneClassifier wiring (D2) |
+| `wayland/scene_classifier.hpp` | pure Tier decision logic (+ `test-scene-classifier.cpp`) |
+| `wayland/westeros-desktop.cpp` | runner (D4) |
+| `wayland/meson.build` | wcs generation + all Wayland targets |
+| `tools/verify-upstream-refs.sh` | grounding-reference gate against the pinned Westeros |
+| `plan.md` | implementation & test plan (corrections folded in place) |
+
+## License
+
+Apache License 2.0 — see [`LICENSE`](LICENSE).
