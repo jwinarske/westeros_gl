@@ -151,3 +151,10 @@ api_surface_test = executable('wstgl-api-surface-test',
   link_with    : westeros_gl,
   install      : false)
 test('api-surface', api_surface_test)
+
+# T-U13: SceneClassifier predicate + hysteresis. Pure logic, no compositor.
+scene_classifier_test = executable('wstgl-scene-classifier-test',
+  'test-scene-classifier.cpp',
+  include_directories : include_directories('.'),
+  install      : false)
+test('scene-classifier', scene_classifier_test)
