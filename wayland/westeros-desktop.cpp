@@ -1,14 +1,130 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 The westeros-gl Contributors
 //
-// westeros-desktop runner (D4): creates the WstCompositor, loads the wcs
-// renderer module, wires parent-seat input into the injection API, and reads
-// WSTGL_* env config (plan.md sections 3.8-3.10, Phases 1/3). Phase 0
-// placeholder.
-#include <cstdio>
+// westeros-desktop -- runs an unpatched Westeros compositor as a Wayland client
+// (an xdg_toplevel) inside the host session.
+//
+// It creates a WstCompositor, loads the stock GL renderer module, and starts
+// it. The renderer draws through the Wayland WstGL provider (libwesteros_gl.so):
+// render-gl's WstGL* and eglGetDisplay symbols must resolve to that provider, so
+// the provider is linked into this runner (and can also be LD_PRELOAD'ed). The
+// provider redirects the renderer's EGL onto the parent connection and maps the
+// composite output as a toplevel.
+//
+// Config (env):
+//   WSTGL_RENDERER_MODULE   renderer .so (default libwesteros_render_gl.so.0.0.0)
+//   WSTGL_DISPLAY_NAME      nested compositor socket (default westeros-0)
+//   WSTGL_OUTPUT_WIDTH      nested output width  (default 1280)
+//   WSTGL_OUTPUT_HEIGHT     nested output height (default 720)
+//   WSTGL_FRAMERATE         nested frame rate    (optional)
+//   WSTGL_TITLE             toplevel title       (consumed by the provider)
+//
+// Exit codes (N-06): 0 clean shutdown; 70 compositor create/config/start
+// failure.
+#include "wstgl-wayland.h"  // WstGLSetShutdownCallback (pulls in westeros-gl.h)
 
-int main(int, char**) {
-  std::fprintf(stderr,
-      "westeros-desktop: not yet implemented (Phase 0 scaffolding)\n");
+#include "westeros-compositor.h"
+
+#include <atomic>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+
+namespace {
+
+std::atomic<bool> g_running{false};
+
+void onSignal(int /*sig*/) { g_running.store(false); }
+
+// Westeros stopped on its own (fatal renderer/display error, etc.).
+void onTerminated(WstCompositor* /*wctx*/, void* /*user*/) {
+  g_running.store(false);
+}
+
+// The parent closed our toplevel (xdg_toplevel.close). Runs on the provider's
+// dispatch thread; just leave the run loop -- teardown happens on main.
+void onParentClose(void* /*user*/) { g_running.store(false); }
+
+int envInt(const char* name, int dflt) {
+  const char* v = getenv(name);
+  if (!v || !v[0])
+    return dflt;
+  const int n = atoi(v);
+  return n > 0 ? n : dflt;
+}
+
+const char* envStr(const char* name, const char* dflt) {
+  const char* v = getenv(name);
+  return (v && v[0]) ? v : dflt;
+}
+
+}  // namespace
+
+int main(int /*argc*/, char** /*argv*/) {
+  const char* rendererModule =
+      envStr("WSTGL_RENDERER_MODULE", "libwesteros_render_gl.so.0.0.0");
+  const char* displayName = envStr("WSTGL_DISPLAY_NAME", "westeros-0");
+  const int width = envInt("WSTGL_OUTPUT_WIDTH", 1280);
+  const int height = envInt("WSTGL_OUTPUT_HEIGHT", 720);
+  const int frameRate = envInt("WSTGL_FRAMERATE", 0);
+
+  WstCompositor* wctx = WstCompositorCreate();
+  if (!wctx) {
+    std::fprintf(stderr, "westeros-desktop: WstCompositorCreate failed\n");
+    return 70;
+  }
+
+  bool ok = WstCompositorSetTerminatedCallback(wctx, onTerminated, nullptr) &&
+            WstCompositorSetRendererModule(wctx, rendererModule) &&
+            WstCompositorSetOutputSize(wctx, width, height) &&
+            WstCompositorSetDisplayName(wctx, displayName);
+  if (ok && frameRate > 0)
+    ok = WstCompositorSetFrameRate(wctx, static_cast<unsigned int>(frameRate));
+  if (!ok) {
+    std::fprintf(stderr, "westeros-desktop: configuration failed: %s\n",
+                 WstCompositorGetLastErrorDetail(wctx));
+    WstCompositorDestroy(wctx);
+    return 70;
+  }
+
+  // Route xdg_toplevel.close into the run loop before the renderer starts (the
+  // callback is process-scoped, so it survives the context the renderer creates).
+  WstGLSetShutdownCallback(nullptr, onParentClose, nullptr);
+
+  struct sigaction sa {};
+  sa.sa_handler = onSignal;
+  sigaction(SIGINT, &sa, nullptr);
+  sigaction(SIGTERM, &sa, nullptr);
+
+  g_running.store(true);
+  if (!WstCompositorStart(wctx)) {
+    std::fprintf(stderr, "westeros-desktop: WstCompositorStart failed: %s\n",
+                 WstCompositorGetLastErrorDetail(wctx));
+    WstCompositorDestroy(wctx);
+    return 70;
+  }
+
+  // Apply the requested output size. render-gl creates its GL window at a
+  // built-in default; this pushes the mode through so the composite output (and
+  // our toplevel) match the requested size. Full configure-driven resize is a
+  // later concern; this is the one-time initial mode set the sample runner does.
+  WstCompositorResolutionChangeBegin(wctx);
+  WstCompositorResolutionChangeEnd(wctx, width, height);
+
+  std::fprintf(
+      stderr,
+      "westeros-desktop: nested compositor '%s' up (%dx%d, renderer %s)\n",
+      displayName, width, height, rendererModule);
+
+  // The compositor drives its own render thread; idle here until a signal, a
+  // parent close, or the terminated callback.
+  const timespec tick{0, 20 * 1000 * 1000};  // 20 ms
+  while (g_running.load())
+    nanosleep(&tick, nullptr);
+
+  WstCompositorStop(wctx);
+  WstCompositorDestroy(wctx);
+  std::fprintf(stderr, "westeros-desktop: clean exit\n");
   return 0;
 }

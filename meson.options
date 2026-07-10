@@ -14,3 +14,8 @@ option('wcs_root',
   type        : 'string',
   value       : '/mnt/raid10/workspace-automation/app/wayland-cxx-scanner',
   description  : 'Wayland backend only: path to a wayland-cxx-scanner checkout providing the wayland-cxx-scanner tool (under build/src/) and the header-only wl/ framework (under include/)')
+
+option('westeros_root',
+  type        : 'string',
+  value       : '/mnt/raid10/workspace-automation/app/westeros-2.1.1',
+  description  : 'Wayland backend only: path to a Westeros checkout providing westeros-compositor.h and a built libwesteros_compositor (under .libs/). When unset or not found, westeros-desktop builds as a placeholder')

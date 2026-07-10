@@ -102,13 +102,29 @@ shared_library('westeros_render_wcs',
 # D3: extension header (seat wiring, tier control, stats query).
 install_headers('wstgl-wayland.h')
 
-# D4: westeros-desktop runner binary.
-executable('westeros-desktop',
-  'westeros-desktop.cpp',
-  include_directories : wl_inc,
-  link_with    : westeros_gl,
-  dependencies : [wl_client_dep, egl_dep, dl_dep],
-  install      : true)
+# D4: westeros-desktop runner binary. The real runner links libwesteros_compositor
+# from -Dwesteros_root; when that is unset or the library is not found, a
+# placeholder is built so the target stays present.
+westeros_root = get_option('westeros_root')
+westeros_lib = cc.find_library('westeros_compositor',
+  dirs : join_paths(meson.current_source_dir(), '..', westeros_root, '.libs'),
+  required : false)
+
+if westeros_root != '' and westeros_lib.found()
+  westeros_inc = include_directories(join_paths('..', westeros_root),
+    is_system : true)
+  executable('westeros-desktop',
+    'westeros-desktop.cpp',
+    include_directories : [wl_inc, westeros_inc],
+    link_with    : westeros_gl,
+    dependencies : [westeros_lib, wl_client_dep, egl_dep, dl_dep],
+    install      : true)
+else
+  message('Westeros not found (-Dwesteros_root); building placeholder westeros-desktop')
+  executable('westeros-desktop',
+    'westeros-desktop-stub.cpp',
+    install      : true)
+endif
 
 # T-U04: WstGL API-surface contract (symbol completeness + pixmap not-supported
 # tolerance). Needs no compositor; runs under `meson test`.

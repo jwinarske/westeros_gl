@@ -162,13 +162,6 @@ struct WstGLCtxImpl {
 
   // Single nested toplevel (N1). Lifetime guarded by g_ctxLock.
   NativeWindow* window = nullptr;
-
-  // Runner shutdown callback (xdg_toplevel.close). Guarded by its own lock so
-  // the dispatch thread never contends g_ctxLock, which WstGLTerm holds across
-  // the thread join.
-  std::mutex cbLock;
-  WstGLShutdownCallback shutdownCb = nullptr;
-  void* shutdownData = nullptr;
 };
 
 namespace {
@@ -177,6 +170,14 @@ namespace {
 // context through g_ctx under g_ctxLock. One nested compositor == one context.
 WstGLCtxImpl* g_ctx = nullptr;
 std::mutex g_ctxLock;
+
+// Process-global shutdown callback (xdg_toplevel.close). Process-scoped rather
+// than per-context so the runner can register it before render-gl's WstGLInit
+// creates the context. Its own lock keeps the dispatch thread off g_ctxLock,
+// which WstGLTerm holds across the thread join.
+std::mutex g_shutdownLock;
+WstGLShutdownCallback g_shutdownCb = nullptr;
+void* g_shutdownData = nullptr;
 
 // ── Native window (xdg_toplevel lifecycle) ──────────────────────────────────
 struct NativeWindow {
@@ -234,7 +235,6 @@ void onToplevelConfigure(void* /*data*/, wl_proxy*, int32_t w, int32_t h,
 }
 void onToplevelClose(void* data, wl_proxy*) {
   auto* win = static_cast<NativeWindow*>(data);
-  WstGLCtxImpl* c = win->ctx;
   {
     std::lock_guard<std::mutex> lk(win->m);
     win->closed = true;
@@ -244,9 +244,9 @@ void onToplevelClose(void* data, wl_proxy*) {
   WstGLShutdownCallback cb = nullptr;
   void* cbData = nullptr;
   {
-    std::lock_guard<std::mutex> lk(c->cbLock);
-    cb = c->shutdownCb;
-    cbData = c->shutdownData;
+    std::lock_guard<std::mutex> lk(g_shutdownLock);
+    cb = g_shutdownCb;
+    cbData = g_shutdownData;
   }
   if (cb)
     cb(cbData);  // runs on the dispatch thread; must not call WstGLTerm
@@ -745,14 +745,14 @@ void WstGLReleaseNativePixmap(WstGLCtx*, void*) {}
 
 // ── wstgl-wayland.h extensions ──────────────────────────────────────────────
 
-void WstGLSetShutdownCallback(WstGLCtx* ctx, WstGLShutdownCallback cb,
+void WstGLSetShutdownCallback(WstGLCtx* /*ctx*/, WstGLShutdownCallback cb,
                               void* userData) {
-  auto* c = reinterpret_cast<WstGLCtxImpl*>(ctx);
-  if (!c)
-    return;
-  std::lock_guard<std::mutex> lk(c->cbLock);
-  c->shutdownCb = cb;
-  c->shutdownData = userData;
+  // Process-scoped: the single nested compositor's toplevel drives it, and the
+  // runner registers it before render-gl creates the context. Accepts a null
+  // context so it can be called before WstGLInit.
+  std::lock_guard<std::mutex> lk(g_shutdownLock);
+  g_shutdownCb = cb;
+  g_shutdownData = userData;
 }
 
 void WstGLSetTierMax(WstGLCtx*, int /*tierMax*/) {
