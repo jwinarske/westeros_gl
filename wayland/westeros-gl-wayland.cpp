@@ -98,6 +98,8 @@ using wayland::client::wl_buffer_traits;
 using wayland::client::wl_callback_traits;
 using wayland::client::wl_compositor_traits;
 using wayland::client::wl_seat_traits;
+using wayland::client::wl_subcompositor_traits;
+using wayland::client::wl_subsurface_traits;
 using wayland::client::wl_surface_traits;
 using linux_dmabuf_v1::client::zwp_linux_buffer_params_v1_traits;
 using xdg_shell::client::xdg_surface_traits;
@@ -105,6 +107,7 @@ using xdg_shell::client::xdg_toplevel_traits;
 using xdg_shell::client::xdg_wm_base_traits;
 using linux_dmabuf_v1::client::zwp_linux_dmabuf_v1_traits;
 using viewporter::client::wp_viewporter_traits;
+using viewporter::client::wp_viewport_traits;
 using xdg_decoration_unstable_v1::client::zxdg_decoration_manager_v1_traits;
 using xdg_decoration_unstable_v1::client::zxdg_toplevel_decoration_v1_traits;
 using presentation_time::client::wp_presentation_traits;
@@ -192,6 +195,7 @@ struct WstGLCtxImpl {
   BoundGlobal seat;
   BoundGlobal dmabuf;
   BoundGlobal viewporter;
+  BoundGlobal subcompositor;  // wl_subcompositor (Tier 1 video subsurface)
   BoundGlobal decoration;
   BoundGlobal presentation;  // wp_presentation (optional)
 
@@ -301,6 +305,15 @@ struct NativeWindow {
   wl_proxy* pendingPassthrough = nullptr;
   int passW = 0;
   int passH = 0;
+
+  // Tier 1 hole punch: a wl_subsurface placed below the toplevel for video.
+  // Free -> Reserved (subsurface created) -> Active (buffer shown) -> Draining
+  // (detached) -> Free. Render-thread only.
+  enum class VideoState { Free, Reserved, Active, Draining };
+  VideoState videoState = VideoState::Free;
+  wl_proxy* videoSurface = nullptr;     // wl_surface for the video plane
+  wl_proxy* videoSubsurface = nullptr;  // wl_subsurface, child of `surface`
+  wl_proxy* videoViewport = nullptr;    // wp_viewport (scales to the rect)
 };
 
 constexpr uint32_t kDecoModeServerSide = 2;  // zxdg_toplevel_decoration_v1.mode
@@ -402,6 +415,14 @@ void teardownWindowProxies(NativeWindow* w) {
       p = nullptr;
     }
   };
+  // Video plane (Tier 1) first: the subsurface and viewport are children of the
+  // toplevel surface, destroyed before it.
+  if (w->videoViewport)
+    wl_proxy_destroy(std::exchange(w->videoViewport, nullptr));
+  destroy(w->videoSubsurface, wl_subsurface_traits::Op::Destroy);
+  destroy(w->videoSurface, wl_surface_traits::Op::Destroy);
+  w->videoState = NativeWindow::VideoState::Free;
+
   destroy(w->decoration, zxdg_toplevel_decoration_v1_traits::Op::Destroy);
   destroy(w->xdgToplevel, xdg_toplevel_traits::Op::Destroy);
   destroy(w->xdgSurface, xdg_surface_traits::Op::Destroy);
@@ -925,6 +946,9 @@ void onGlobal(WstGLCtxImpl* c,
   else if (iface == wp_viewporter_traits::interface_name)
     c->viewporter = bindGlobal<wp_viewporter_traits>(reg, name, version,
                                                      WP_VIEWPORTER_INTERFACE_VERSION);
+  else if (iface == wl_subcompositor_traits::interface_name)
+    c->subcompositor = bindGlobal<wl_subcompositor_traits>(
+        reg, name, version, WL_SUBCOMPOSITOR_INTERFACE_VERSION);
   else if (iface == zxdg_decoration_manager_v1_traits::interface_name)
     c->decoration = bindGlobal<zxdg_decoration_manager_v1_traits>(
         reg, name, version, ZXDG_DECORATION_MANAGER_V1_INTERFACE_VERSION);
@@ -1123,6 +1147,7 @@ void WstGLTerm(WstGLCtx* ctx) {
   destroyProxy(c->seat);
   destroyProxy(c->dmabuf);
   destroyProxy(c->viewporter);
+  destroyProxy(c->subcompositor);
   destroyProxy(c->decoration);
   destroyProxy(c->presentation);
 
@@ -1396,6 +1421,111 @@ void WstGLReleaseBridgedBuffer(WstGLCtx* ctx, void* key) {
       wl_proxy_destroy(it->second);
     c->bridgeCache.erase(it);
   }
+}
+
+bool WstGLSetVideoSurface(WstGLCtx* ctx, void* key, int x, int y, int width,
+                          int height, uint32_t format, uint64_t modifier,
+                          int planeCount, const int* fds,
+                          const uint32_t* offsets, const uint32_t* strides) {
+  WstGLCtxImpl* c = resolveCtx(ctx);
+  if (!c || !c->subcompositor.proxy || !c->dmabuf.proxy || planeCount <= 0)
+    return false;
+  NativeWindow* w = nullptr;
+  {
+    std::lock_guard<std::mutex> g(g_ctxLock);
+    w = c->window;
+  }
+  if (!w || !w->surface)
+    return false;
+
+  // Lazily create the video surface + a subsurface placed below the composite.
+  // Placement (place_below, set_position) is applied on the toplevel's next
+  // commit; set_desync lets the video buffer commit independently of it.
+  if (!w->videoSurface) {
+    w->videoSurface = wl_proxy_marshal_flags(
+        c->compositor.proxy, wl_compositor_traits::Op::CreateSurface,
+        &wl_surface_traits::wl_iface(),
+        wl_proxy_get_version(c->compositor.proxy), 0, nullptr);
+    if (!w->videoSurface)
+      return false;
+    w->videoSubsurface = wl_proxy_marshal_flags(
+        c->subcompositor.proxy, wl_subcompositor_traits::Op::GetSubsurface,
+        &wl_subsurface_traits::wl_iface(),
+        wl_proxy_get_version(c->subcompositor.proxy), 0, nullptr, w->videoSurface,
+        w->surface);
+    if (!w->videoSubsurface)
+      return false;
+    const uint32_t sv = wl_proxy_get_version(w->videoSubsurface);
+    wl_proxy_marshal_flags(w->videoSubsurface,
+                           wl_subsurface_traits::Op::PlaceBelow, nullptr, sv, 0,
+                           w->surface);
+    wl_proxy_marshal_flags(w->videoSubsurface,
+                           wl_subsurface_traits::Op::SetDesync, nullptr, sv, 0);
+    if (c->viewporter.proxy)
+      w->videoViewport = wl_proxy_marshal_flags(
+          c->viewporter.proxy, wp_viewporter_traits::Op::GetViewport,
+          &wp_viewport_traits::wl_iface(),
+          wl_proxy_get_version(c->viewporter.proxy), 0, nullptr, w->videoSurface);
+    w->videoState = NativeWindow::VideoState::Reserved;
+  }
+
+  wl_proxy* buf = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(c->bridgeMutex);
+    const auto it = c->bridgeCache.find(key);
+    if (it != c->bridgeCache.end()) {
+      buf = it->second;
+    } else {
+      buf = bridgeCreateParentBuffer(c, format, modifier, width, height,
+                                     planeCount, fds, offsets, strides);
+      if (buf)
+        c->bridgeCache[key] = buf;
+    }
+  }
+  if (!buf)
+    return false;
+
+  // Position/scale the subsurface, attach the video buffer, and commit it
+  // (desync -> applies now; visible once the toplevel commit applies placement).
+  wl_proxy_marshal_flags(w->videoSubsurface,
+                         wl_subsurface_traits::Op::SetPosition, nullptr,
+                         wl_proxy_get_version(w->videoSubsurface), 0, x, y);
+  if (w->videoViewport)
+    wl_proxy_marshal_flags(w->videoViewport, wp_viewport_traits::Op::SetDestination,
+                           nullptr, wl_proxy_get_version(w->videoViewport), 0,
+                           width, height);
+  const uint32_t vv = wl_proxy_get_version(w->videoSurface);
+  wl_proxy_marshal_flags(w->videoSurface, wl_surface_traits::Op::Attach, nullptr,
+                         vv, 0, buf, 0, 0);
+  wl_proxy_marshal_flags(w->videoSurface, wl_surface_traits::Op::Damage, nullptr,
+                         vv, 0, 0, 0, width, height);
+  wl_proxy_marshal_flags(w->videoSurface, wl_surface_traits::Op::Commit, nullptr,
+                         vv, 0);
+  wl_display_flush(c->display.Get());
+  w->videoState = NativeWindow::VideoState::Active;
+  return true;
+}
+
+void WstGLHideVideoSurface(WstGLCtx* ctx) {
+  WstGLCtxImpl* c = resolveCtx(ctx);
+  if (!c)
+    return;
+  NativeWindow* w = nullptr;
+  {
+    std::lock_guard<std::mutex> g(g_ctxLock);
+    w = c->window;
+  }
+  if (!w || !w->videoSurface)
+    return;
+  // Detach: attach a null buffer and commit. The subsurface stays (Draining)
+  // for quick reuse; the composite may fill the hole again.
+  const uint32_t vv = wl_proxy_get_version(w->videoSurface);
+  wl_proxy_marshal_flags(w->videoSurface, wl_surface_traits::Op::Attach, nullptr,
+                         vv, 0, nullptr, 0, 0);
+  wl_proxy_marshal_flags(w->videoSurface, wl_surface_traits::Op::Commit, nullptr,
+                         vv, 0);
+  wl_display_flush(c->display.Get());
+  w->videoState = NativeWindow::VideoState::Draining;
 }
 
 // ==========================================================================

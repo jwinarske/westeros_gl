@@ -67,6 +67,22 @@ bool WstGLPassthroughDmabuf(WstGLCtx* ctx, void* key, uint32_t format,
 // destroyed). Safe to call for an unknown key.
 void WstGLReleaseBridgedBuffer(WstGLCtx* ctx, void* key);
 
+// --- Tier 1 hole punch (plan.md 3.6) ----------------------------------------
+// Route a wl_vpc-style video dmabuf to a wl_subsurface placed below the
+// composite toplevel, positioned and scaled to the (x, y, width, height) rect.
+// The composite GL pass must render an alpha-0 hole at the same rect so the
+// video shows through. The subsurface placement takes effect on the toplevel's
+// next commit (the next eglSwapBuffers). Plane fds are dup'd. Returns true if
+// the video buffer was bridged and attached.
+bool WstGLSetVideoSurface(WstGLCtx* ctx, void* key, int x, int y, int width,
+                          int height, uint32_t format, uint64_t modifier,
+                          int planeCount, const int* fds,
+                          const uint32_t* offsets, const uint32_t* strides);
+
+// Hide the video subsurface (detach its buffer). The hole may be filled by the
+// composite again. Takes effect on the toplevel's next commit.
+void WstGLHideVideoSurface(WstGLCtx* ctx);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
