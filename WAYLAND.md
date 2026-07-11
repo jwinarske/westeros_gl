@@ -125,6 +125,15 @@ coordinates are surface-local, and the toplevel is the output-sized composite
 surface, so they map straight to output pixels. Scroll/axis and touch carry no
 Westeros injection entry point and are not forwarded yet.
 
+### Fractional scale (HiDPI)
+
+When the host offers `wp_fractional_scale_v1`, the provider subscribes to the
+toplevel's preferred scale. On a scale other than 1.0 it resizes the compositor
+to the physical pixel size (logical × scale) and presents it back at the logical
+size through a `wp_viewport`, so content renders at the output's density instead
+of being upscaled. On a 1.0 output it is a no-op. Requires `wp_viewporter`; with
+no viewport the scale is ignored (the surface renders at logical pixels).
+
 ---
 
 ## Build
