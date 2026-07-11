@@ -33,6 +33,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 
 namespace {
@@ -182,6 +183,28 @@ int main(int /*argc*/, char** /*argv*/) {
         default:
           break;
       }
+    }
+
+    // Inject touch frames the provider assembled from the parent seat. Each drain
+    // is one wl_touch frame; build a WstTouchSet and hand it to the compositor.
+    WstGLTouchPoint tpts[16];
+    int tn;
+    while ((tn = WstGLDrainTouchFrame(nullptr, tpts, 16)) >= 0) {
+      WstTouchSet set;
+      std::memset(&set, 0, sizeof set);
+      const int m = tn < WST_MAX_TOUCH ? tn : WST_MAX_TOUCH;
+      for (int i = 0; i < m; ++i) {
+        set.touch[i].id = tpts[i].id;
+        set.touch[i].x = tpts[i].x;
+        set.touch[i].y = tpts[i].y;
+        set.touch[i].valid = true;
+        set.touch[i].starting = (tpts[i].flags & WSTGL_TOUCH_STARTING) != 0;
+        set.touch[i].stopping = (tpts[i].flags & WSTGL_TOUCH_STOPPING) != 0;
+        set.touch[i].moved = (tpts[i].flags & WSTGL_TOUCH_MOVED) != 0;
+      }
+      if (g_inputDebug)
+        std::fprintf(stderr, "inject: touch frame, %d point(s)\n", tn);
+      WstCompositorTouchEvent(wctx, &set);
     }
     nanosleep(&tick, nullptr);
   }

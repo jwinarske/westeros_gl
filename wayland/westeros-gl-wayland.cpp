@@ -41,6 +41,7 @@
 #include "westeros-gl.h"
 #include "wstgl-wayland.h"  // WstGLShutdownCallback + Wayland-backend extensions
 #include "input_modifiers.hpp"  // wstgl::modifiersAfterKey
+#include "touch_tracker.hpp"    // wstgl::TouchTracker
 
 // wcs-generated client protocol bindings (interface traits + versions).
 #include "wayland_client.hpp"
@@ -112,6 +113,7 @@ using wayland::client::wl_compositor_traits;
 using wayland::client::wl_seat_traits;
 using wayland::client::wl_keyboard_traits;
 using wayland::client::wl_pointer_traits;
+using wayland::client::wl_touch_traits;
 using wayland::client::wl_subcompositor_traits;
 using wayland::client::wl_subsurface_traits;
 using wayland::client::wl_surface_traits;
@@ -312,9 +314,18 @@ struct WstGLCtxImpl {
   // WstKeyboard_modifiers bitmask, tracked from key events (dispatch-thread only).
   wl_proxy* seatKeyboard = nullptr;
   wl_proxy* seatPointer = nullptr;
+  wl_proxy* seatTouch = nullptr;
   wstgl::ModifierTracker seatModifiers;  // dispatch-thread only
   std::vector<WstGLInputEvent> inputQueue;
   std::mutex inputMutex;
+
+  // Touch: the tracker assembles wl_touch events into per-frame deltas on the
+  // dispatch thread; each frame is queued for the runner, which builds a
+  // WstTouchSet and injects it. touchTracker is dispatch-thread only; the queue
+  // is guarded by touchMutex.
+  wstgl::TouchTracker touchTracker;
+  std::vector<std::vector<WstGLTouchPoint>> touchFrames;
+  std::mutex touchMutex;
 
   // Dispatch thread servicing `queue`.
   std::thread dispatchThread;
@@ -954,6 +965,59 @@ const GenericFn kPointerListener[] = {
     reinterpret_cast<GenericFn>(onPtrAxisValue120),  // axis_value120 = 9
     reinterpret_cast<GenericFn>(onPtrAxisRelDir)};   // axis_relative_direction = 10
 
+// Snapshot the tracker's per-frame delta and queue it for the runner.
+void queueTouchFrame(WstGLCtxImpl* c) {
+  wstgl::TouchPointOut tp[16];
+  const int n = c->touchTracker.frame(tp, 16);
+  if (n <= 0)
+    return;
+  std::vector<WstGLTouchPoint> frame;
+  frame.reserve(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i)
+    frame.push_back(WstGLTouchPoint{tp[i].id, tp[i].x, tp[i].y, tp[i].flags});
+  std::lock_guard<std::mutex> lk(c->touchMutex);
+  c->touchFrames.push_back(std::move(frame));
+}
+
+// wl_touch listener. Coordinates are surface-local wl_fixed on the output-sized
+// toplevel, so they map to output pixels. The tracker assembles per-frame deltas;
+// on frame (or cancel) the delta is queued for the runner.
+void onTouchDown(void* data, wl_proxy*, uint32_t, uint32_t, wl_proxy*, int32_t id,
+                 wl_fixed_t x, wl_fixed_t y) {
+  auto* c = static_cast<WstGLCtxImpl*>(data);
+  const int ix = wl_fixed_to_int(x), iy = wl_fixed_to_int(y);
+  WGL_LOG(2, "seat: touch down id=%d %d,%d", id, ix, iy);
+  c->touchTracker.down(id, ix, iy);
+}
+void onTouchUp(void* data, wl_proxy*, uint32_t, uint32_t, int32_t id) {
+  auto* c = static_cast<WstGLCtxImpl*>(data);
+  WGL_LOG(2, "seat: touch up id=%d", id);
+  c->touchTracker.up(id);
+}
+void onTouchMotion(void* data, wl_proxy*, uint32_t, int32_t id, wl_fixed_t x,
+                   wl_fixed_t y) {
+  auto* c = static_cast<WstGLCtxImpl*>(data);
+  c->touchTracker.motion(id, wl_fixed_to_int(x), wl_fixed_to_int(y));
+}
+void onTouchFrame(void* data, wl_proxy*) {
+  queueTouchFrame(static_cast<WstGLCtxImpl*>(data));
+}
+void onTouchCancel(void* data, wl_proxy*) {
+  auto* c = static_cast<WstGLCtxImpl*>(data);
+  c->touchTracker.cancel();
+  queueTouchFrame(c);  // deliver the resulting touch-ups
+}
+void onTouchShape(void*, wl_proxy*, int32_t, wl_fixed_t, wl_fixed_t) {}
+void onTouchOrientation(void*, wl_proxy*, int32_t, wl_fixed_t) {}
+const GenericFn kTouchListener[] = {
+    reinterpret_cast<GenericFn>(onTouchDown),          // down = 0
+    reinterpret_cast<GenericFn>(onTouchUp),            // up = 1
+    reinterpret_cast<GenericFn>(onTouchMotion),        // motion = 2
+    reinterpret_cast<GenericFn>(onTouchFrame),         // frame = 3
+    reinterpret_cast<GenericFn>(onTouchCancel),        // cancel = 4
+    reinterpret_cast<GenericFn>(onTouchShape),         // shape = 5
+    reinterpret_cast<GenericFn>(onTouchOrientation)};  // orientation = 6
+
 // wp_fractional_scale_v1.preferred_scale (A5): the parent's preferred scale for
 // our toplevel, in 120ths. Resize the compositor to the physical size so it
 // renders at the output's density; the toplevel's wp_viewport presents it back
@@ -1006,6 +1070,13 @@ void onSeatCapabilities(void* data, wl_proxy* seat, uint32_t caps) {
     if (c->seatPointer)
       wl_proxy_add_listener(c->seatPointer,
                             (void (**)(void))kPointerListener, c);
+  }
+  if ((caps & 4u) && !c->seatTouch) {  // WL_SEAT_CAPABILITY_TOUCH
+    c->seatTouch = wl_proxy_marshal_flags(
+        seat, wl_seat_traits::Op::GetTouch, &wl_touch_traits::wl_iface(), sv, 0,
+        nullptr);
+    if (c->seatTouch)
+      wl_proxy_add_listener(c->seatTouch, (void (**)(void))kTouchListener, c);
   }
 }
 void onSeatName(void*, wl_proxy*, const char*) {}
@@ -1727,6 +1798,10 @@ void WstGLTerm(WstGLCtx* ctx) {
     wl_proxy_destroy(c->seatPointer);
     c->seatPointer = nullptr;
   }
+  if (c->seatTouch) {
+    wl_proxy_destroy(c->seatTouch);
+    c->seatTouch = nullptr;
+  }
   destroyProxy(c->compositor);
   destroyProxy(c->xdgWmBase);
   destroyProxy(c->seat);
@@ -2267,6 +2342,23 @@ int WstGLDrainInput(WstGLCtx* ctx, WstGLInputEvent* events, int maxEvents) {
   for (int i = 0; i < n; ++i)
     events[i] = c->inputQueue[i];
   c->inputQueue.erase(c->inputQueue.begin(), c->inputQueue.begin() + n);
+  return n;
+}
+
+int WstGLDrainTouchFrame(WstGLCtx* ctx, WstGLTouchPoint* points, int maxPoints) {
+  WstGLCtxImpl* c = resolveCtx(ctx);
+  if (!c || !points || maxPoints <= 0)
+    return -1;
+  std::lock_guard<std::mutex> lk(c->touchMutex);
+  if (c->touchFrames.empty())
+    return -1;
+  const std::vector<WstGLTouchPoint>& frame = c->touchFrames.front();
+  const int n = static_cast<int>(frame.size()) < maxPoints
+                    ? static_cast<int>(frame.size())
+                    : maxPoints;
+  for (int i = 0; i < n; ++i)
+    points[i] = frame[i];
+  c->touchFrames.erase(c->touchFrames.begin());
   return n;
 }
 

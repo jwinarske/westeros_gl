@@ -114,16 +114,18 @@ are recorded and exposed through `WstGLGetStatsJson` / `SIGUSR2`.
 
 ### Input forwarding
 
-The provider mirrors the parent `wl_seat` — keyboard and pointer — on its
-dispatch thread and queues the events. The runner drains that queue on its own
-thread (`WstGLDrainInput`) and injects each event into the compositor
-(`WstCompositorKeyEvent` / `WstCompositorPointer*`), so the `WstCompositor*` calls
-stay on one thread and never clash with a reconfigure. Evdev keycodes and
-button codes pass through unchanged (Westeros re-emits them to its own clients);
-modifiers are tracked from keycodes, which is keymap-independent. Pointer
-coordinates are surface-local, and the toplevel is the output-sized composite
-surface, so they map straight to output pixels. Scroll/axis and touch carry no
-Westeros injection entry point and are not forwarded yet.
+The provider mirrors the parent `wl_seat` — keyboard, pointer, and touch — on
+its dispatch thread and queues the events. The runner drains those queues on its
+own thread (`WstGLDrainInput` / `WstGLDrainTouchFrame`) and injects each into the
+compositor (`WstCompositorKeyEvent` / `WstCompositorPointer*` /
+`WstCompositorTouchEvent`), so the `WstCompositor*` calls stay on one thread and
+never clash with a reconfigure. Evdev keycodes and button codes pass through
+unchanged (Westeros re-emits them to its own clients); modifiers are tracked from
+keycodes, which is keymap-independent. Pointer and touch coordinates are
+surface-local, and the toplevel is the output-sized composite surface, so they
+map straight to output pixels. Touch events are assembled into the per-frame
+`WstTouchSet` delta Westeros expects. Scroll/axis carries no Westeros injection
+entry point and is not forwarded.
 
 ### Fractional scale (HiDPI)
 
@@ -251,6 +253,7 @@ upstream, out of scope here).
 | `wayland/westeros-render-wcs.cpp` | renderer module: seeding + SceneClassifier wiring |
 | `wayland/scene_classifier.hpp` | pure Tier decision logic |
 | `wayland/input_modifiers.hpp` | pure evdev → Westeros modifier tracking |
+| `wayland/touch_tracker.hpp` | pure wl_touch → per-frame WstTouchSet assembly |
 | `wayland/westeros-desktop.cpp` | runner (creates the compositor, injects input) |
 | `wayland/tests/` | test suite (unit, mock-based, live) + `harness.hpp` |
 | `wayland/meson.build` | wcs generation + all Wayland targets |
