@@ -122,6 +122,8 @@ using xdg_shell::client::xdg_wm_base_traits;
 using linux_dmabuf_v1::client::zwp_linux_dmabuf_v1_traits;
 using viewporter::client::wp_viewporter_traits;
 using viewporter::client::wp_viewport_traits;
+using fractional_scale_v1::client::wp_fractional_scale_manager_v1_traits;
+using fractional_scale_v1::client::wp_fractional_scale_v1_traits;
 using xdg_decoration_unstable_v1::client::zxdg_decoration_manager_v1_traits;
 using xdg_decoration_unstable_v1::client::zxdg_toplevel_decoration_v1_traits;
 using presentation_time::client::wp_presentation_traits;
@@ -229,6 +231,7 @@ struct WstGLCtxImpl {
   BoundGlobal decoration;
   BoundGlobal presentation;  // wp_presentation (optional)
   BoundGlobal drmSyncobj;    // wp_linux_drm_syncobj_manager_v1 (explicit sync, optional)
+  BoundGlobal fractionalScaleMgr;  // wp_fractional_scale_manager_v1 (HiDPI, optional)
 
   // The parent's EGLDisplay, resolved lazily by the eglGetDisplay interposer.
   EGLDisplay eglDisplay = EGL_NO_DISPLAY;
@@ -240,11 +243,21 @@ struct WstGLCtxImpl {
   // Frame timeout (occlusion heartbeat), from WSTGL_FRAME_TIMEOUT_MS.
   int frameTimeoutMs = 150;
 
-  // Pending resize from an xdg_toplevel.configure (resizable toplevels). Set on
-  // the dispatch thread, polled by the runner via WstGLGetPendingResize.
+  // Pending resize from an xdg_toplevel.configure (resizable toplevels) or a
+  // fractional-scale change. Set on the dispatch thread, polled by the runner
+  // via WstGLGetPendingResize.
   std::atomic<int> pendingResizeW{0};
   std::atomic<int> pendingResizeH{0};
   std::atomic<bool> resizePending{false};
+
+  // Fractional scale (A5): the toplevel's logical size and the parent's
+  // preferred scale (in 120ths). On a scale change the compositor is resized to
+  // the physical size (logical * scale / 120) and a wp_viewport presents it back
+  // at the logical size, so content is crisp on a HiDPI output. All on the
+  // dispatch thread / runner poll; no window pointer needed.
+  std::atomic<int> logicalW{0};
+  std::atomic<int> logicalH{0};
+  std::atomic<uint32_t> preferredScale120{120};
 
   PaceStats stats;
 
@@ -382,6 +395,8 @@ struct NativeWindow {
   int height = 0;
   bool resizable = false;  // WSTGL_RESIZABLE: honor parent configure sizes
   wl_proxy* surfaceFeedback = nullptr;  // per-surface dmabuf feedback (scanout)
+  wl_proxy* fractionalScale = nullptr;  // wp_fractional_scale_v1 (A5)
+  wl_proxy* toplevelViewport = nullptr; // wp_viewport: physical buffer -> logical (A5)
 
   // First-configure handshake: WstGLCreateNativeWindow (render thread) waits;
   // the xdg_surface.configure listener (dispatch thread) acks and signals.
@@ -548,6 +563,10 @@ void teardownWindowProxies(NativeWindow* w) {
 
   if (w->surfaceFeedback)
     wl_proxy_destroy(std::exchange(w->surfaceFeedback, nullptr));
+  if (w->fractionalScale)
+    wl_proxy_destroy(std::exchange(w->fractionalScale, nullptr));
+  if (w->toplevelViewport)
+    wl_proxy_destroy(std::exchange(w->toplevelViewport, nullptr));
   destroy(w->decoration, zxdg_toplevel_decoration_v1_traits::Op::Destroy);
   destroy(w->xdgToplevel, xdg_toplevel_traits::Op::Destroy);
   destroy(w->xdgSurface, xdg_surface_traits::Op::Destroy);
@@ -934,6 +953,36 @@ const GenericFn kPointerListener[] = {
     reinterpret_cast<GenericFn>(onPtrAxisDiscrete),  // axis_discrete = 8
     reinterpret_cast<GenericFn>(onPtrAxisValue120),  // axis_value120 = 9
     reinterpret_cast<GenericFn>(onPtrAxisRelDir)};   // axis_relative_direction = 10
+
+// wp_fractional_scale_v1.preferred_scale (A5): the parent's preferred scale for
+// our toplevel, in 120ths. Resize the compositor to the physical size so it
+// renders at the output's density; the toplevel's wp_viewport presents it back
+// at the logical size (crisp on a HiDPI output). Only created when a viewport is
+// available, so a resize here always has a viewport to map it back.
+void onFractionalPreferredScale(void* data, wl_proxy*, uint32_t scale120) {
+  auto* c = static_cast<WstGLCtxImpl*>(data);
+  WGL_LOG(2, "fractional scale: preferred_scale %u/120 = %.3f", scale120,
+          scale120 / 120.0);
+  if (scale120 == 0)
+    return;
+  const uint32_t prev =
+      c->preferredScale120.exchange(scale120, std::memory_order_relaxed);
+  if (scale120 == prev)
+    return;  // unchanged
+  const int lw = c->logicalW.load(std::memory_order_relaxed);
+  const int lh = c->logicalH.load(std::memory_order_relaxed);
+  if (lw <= 0 || lh <= 0)
+    return;
+  const int pw = static_cast<int>((static_cast<long>(lw) * scale120 + 60) / 120);
+  const int ph = static_cast<int>((static_cast<long>(lh) * scale120 + 60) / 120);
+  WGL_LOG(1, "fractional scale %.3f -> physical %dx%d (logical %dx%d)",
+          scale120 / 120.0, pw, ph, lw, lh);
+  c->pendingResizeW.store(pw, std::memory_order_relaxed);
+  c->pendingResizeH.store(ph, std::memory_order_relaxed);
+  c->resizePending.store(true, std::memory_order_release);
+}
+const GenericFn kFractionalScaleListener[] = {
+    reinterpret_cast<GenericFn>(onFractionalPreferredScale)};  // preferred_scale=0
 
 // wl_seat.capabilities: bind the keyboard and pointer once the parent announces
 // them (POINTER = 1, KEYBOARD = 2 in the wl_seat capability bitmask).
@@ -1453,6 +1502,9 @@ void onGlobal(WstGLCtxImpl* c,
   } else if (iface == wp_linux_drm_syncobj_manager_v1_traits::interface_name)
     c->drmSyncobj = bindGlobal<wp_linux_drm_syncobj_manager_v1_traits>(
         reg, name, version, WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_INTERFACE_VERSION);
+  else if (iface == wp_fractional_scale_manager_v1_traits::interface_name)
+    c->fractionalScaleMgr = bindGlobal<wp_fractional_scale_manager_v1_traits>(
+        reg, name, version, WP_FRACTIONAL_SCALE_MANAGER_V1_INTERFACE_VERSION);
   // Unknown globals are ignored.
 }
 
@@ -1684,6 +1736,7 @@ void WstGLTerm(WstGLCtx* ctx) {
   destroyProxy(c->decoration);
   destroyProxy(c->presentation);
   destroyProxy(c->drmSyncobj);
+  destroyProxy(c->fractionalScaleMgr);
 
   wl_display_flush(c->display.Get());  // push destructor requests to the parent
   c->registry.Reset();  // before disconnect: touches display internals
@@ -1722,6 +1775,8 @@ void* WstGLCreateNativeWindow(WstGLCtx* ctx, int /*x*/, int /*y*/, int width,
   w->ctx = c;
   w->width = width;
   w->height = height;
+  c->logicalW.store(width, std::memory_order_relaxed);   // A5: logical size
+  c->logicalH.store(height, std::memory_order_relaxed);
 
   // A helper to tear down and bail out on any failure before the window maps.
   // Proxies are torn down under dispatchLock since the dispatch thread is live.
@@ -1847,6 +1902,31 @@ void* WstGLCreateNativeWindow(WstGLCtx* ctx, int /*x*/, int /*y*/, int width,
     if (w->surfaceFeedback)
       wl_proxy_add_listener(w->surfaceFeedback,
                             (void (**)(void))kDmabufFeedbackListener, c);
+  }
+
+  // Fractional scale (A5): only when we can also present physical->logical with a
+  // wp_viewport. Create the viewport with destination = logical size (identity
+  // until a scale != 1 resizes the compositor to physical), then subscribe to
+  // the parent's preferred scale.
+  if (c->fractionalScaleMgr.proxy && c->viewporter.proxy) {
+    w->toplevelViewport = wl_proxy_marshal_flags(
+        c->viewporter.proxy, wp_viewporter_traits::Op::GetViewport,
+        &wp_viewport_traits::wl_iface(),
+        wl_proxy_get_version(c->viewporter.proxy), 0, nullptr, w->surface);
+    if (w->toplevelViewport)
+      wl_proxy_marshal_flags(w->toplevelViewport,
+                             wp_viewport_traits::Op::SetDestination, nullptr,
+                             wl_proxy_get_version(w->toplevelViewport), 0, width,
+                             height);
+    w->fractionalScale = wl_proxy_marshal_flags(
+        c->fractionalScaleMgr.proxy,
+        wp_fractional_scale_manager_v1_traits::Op::GetFractionalScale,
+        &wp_fractional_scale_v1_traits::wl_iface(),
+        wl_proxy_get_version(c->fractionalScaleMgr.proxy), 0, nullptr,
+        w->surface);
+    if (w->fractionalScale)
+      wl_proxy_add_listener(w->fractionalScale,
+                            (void (**)(void))kFractionalScaleListener, c);
   }
 
   // Configured, not yet visibly mapped: the toplevel maps once the renderer
