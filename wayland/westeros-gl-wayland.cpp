@@ -40,6 +40,7 @@
 
 #include "westeros-gl.h"
 #include "wstgl-wayland.h"  // WstGLShutdownCallback + Wayland-backend extensions
+#include "input_modifiers.hpp"  // wstgl::modifiersAfterKey
 
 // wcs-generated client protocol bindings (interface traits + versions).
 #include "wayland_client.hpp"
@@ -109,6 +110,8 @@ using wayland::client::wl_buffer_traits;
 using wayland::client::wl_callback_traits;
 using wayland::client::wl_compositor_traits;
 using wayland::client::wl_seat_traits;
+using wayland::client::wl_keyboard_traits;
+using wayland::client::wl_pointer_traits;
 using wayland::client::wl_subcompositor_traits;
 using wayland::client::wl_subsurface_traits;
 using wayland::client::wl_surface_traits;
@@ -288,6 +291,17 @@ struct WstGLCtxImpl {
   uint32_t scratchImport = 0;
   uint32_t scratchExport = 0;
   uint64_t syncPoint = 0;
+
+  // Input forwarding: the dispatch thread mirrors the parent seat's keyboard and
+  // pointer into inputQueue; WstGLDrainInput hands the events to the runner,
+  // which injects them into the compositor off the dispatch thread. seatKeyboard
+  // / seatPointer are the parent seat's devices; seatModifiers is the running
+  // WstKeyboard_modifiers bitmask, tracked from key events (dispatch-thread only).
+  wl_proxy* seatKeyboard = nullptr;
+  wl_proxy* seatPointer = nullptr;
+  wstgl::ModifierTracker seatModifiers;  // dispatch-thread only
+  std::vector<WstGLInputEvent> inputQueue;
+  std::mutex inputMutex;
 
   // Dispatch thread servicing `queue`.
   std::thread dispatchThread;
@@ -830,6 +844,126 @@ void setupDmabufFeedback(WstGLCtxImpl* c) {
                           (void (**)(void))kDmabufFeedbackListener, c);
 }
 
+// ── Input forwarding ───────────────────────────────────────────────────────
+// The parent seat's keyboard and pointer are mirrored into the context's input
+// queue on the dispatch thread; the runner drains it (WstGLDrainInput) and
+// injects into Westeros. Values carry the Westeros enum semantics so the runner
+// forwards them verbatim: key/button state is released=0 / depressed=1 (the same
+// values wl_keyboard/wl_pointer use for released/pressed), and modifiers is a
+// WstKeyboard_modifiers mask.
+
+void enqueueInput(WstGLCtxImpl* c, int type, int a, int b, int cc) {
+  std::lock_guard<std::mutex> lk(c->inputMutex);
+  c->inputQueue.push_back(WstGLInputEvent{type, a, b, cc});
+}
+
+// wl_keyboard listener. We forward evdev keycodes unchanged (Westeros re-emits
+// them to its own clients' wl_keyboard.key) and track modifiers ourselves, so
+// the parent keymap fd is not needed.
+void onKbKeymap(void*, wl_proxy*, uint32_t, int32_t fd, uint32_t) {
+  if (fd >= 0) close(fd);
+}
+void onKbEnter(void*, wl_proxy*, uint32_t, wl_proxy*, wl_array*) {}
+void onKbLeave(void*, wl_proxy*, uint32_t, wl_proxy*) {}
+void onKbKey(void* data, wl_proxy*, uint32_t, uint32_t, uint32_t key,
+             uint32_t state) {
+  auto* c = static_cast<WstGLCtxImpl*>(data);
+  const bool pressed = state != 0;  // WL_KEYBOARD_KEY_STATE_PRESSED == 1
+  c->seatModifiers.key(key, pressed);
+  const uint32_t mods = c->seatModifiers.mask();
+  WGL_LOG(2, "seat: key %u %s (mods 0x%x)", key, pressed ? "down" : "up", mods);
+  enqueueInput(c, WSTGL_INPUT_KEY, static_cast<int>(key), pressed ? 1 : 0,
+               static_cast<int>(mods));
+}
+void onKbModifiers(void*, wl_proxy*, uint32_t, uint32_t, uint32_t, uint32_t,
+                   uint32_t) {}
+void onKbRepeatInfo(void*, wl_proxy*, int32_t, int32_t) {}
+const GenericFn kKeyboardListener[] = {
+    reinterpret_cast<GenericFn>(onKbKeymap),       // keymap = 0
+    reinterpret_cast<GenericFn>(onKbEnter),        // enter = 1
+    reinterpret_cast<GenericFn>(onKbLeave),        // leave = 2
+    reinterpret_cast<GenericFn>(onKbKey),          // key = 3
+    reinterpret_cast<GenericFn>(onKbModifiers),    // modifiers = 4
+    reinterpret_cast<GenericFn>(onKbRepeatInfo)};  // repeat_info = 5
+
+// wl_pointer listener. Coordinates arrive as wl_fixed surface-local values; our
+// toplevel is the output-sized composite surface, so surface coords == output
+// pixels. The scroll/axis events carry no Westeros injection API and are dropped
+// (documented limitation), as are frame and the axis-detail events.
+void onPtrEnter(void* data, wl_proxy*, uint32_t, wl_proxy*, wl_fixed_t sx,
+                wl_fixed_t sy) {
+  const int x = wl_fixed_to_int(sx), y = wl_fixed_to_int(sy);
+  WGL_LOG(2, "seat: pointer enter %d,%d", x, y);
+  enqueueInput(static_cast<WstGLCtxImpl*>(data), WSTGL_INPUT_POINTER_ENTER, x, y,
+               0);
+}
+void onPtrLeave(void* data, wl_proxy*, uint32_t, wl_proxy*) {
+  WGL_LOG(2, "seat: pointer leave");
+  enqueueInput(static_cast<WstGLCtxImpl*>(data), WSTGL_INPUT_POINTER_LEAVE, 0, 0,
+               0);
+}
+void onPtrMotion(void* data, wl_proxy*, uint32_t, wl_fixed_t sx, wl_fixed_t sy) {
+  const int x = wl_fixed_to_int(sx), y = wl_fixed_to_int(sy);
+  WGL_LOG(3, "seat: motion %d,%d", x, y);  // trace level: high frequency
+  enqueueInput(static_cast<WstGLCtxImpl*>(data), WSTGL_INPUT_POINTER_MOTION, x, y,
+               0);
+}
+void onPtrButton(void* data, wl_proxy*, uint32_t, uint32_t, uint32_t button,
+                 uint32_t state) {
+  const bool pressed = state != 0;
+  WGL_LOG(2, "seat: button %u %s", button, pressed ? "down" : "up");
+  enqueueInput(static_cast<WstGLCtxImpl*>(data), WSTGL_INPUT_POINTER_BUTTON,
+               static_cast<int>(button), pressed ? 1 : 0, 0);
+}
+void onPtrAxis(void*, wl_proxy*, uint32_t, uint32_t, wl_fixed_t) {}
+void onPtrFrame(void*, wl_proxy*) {}
+void onPtrAxisSource(void*, wl_proxy*, uint32_t) {}
+void onPtrAxisStop(void*, wl_proxy*, uint32_t, uint32_t) {}
+void onPtrAxisDiscrete(void*, wl_proxy*, uint32_t, int32_t) {}
+void onPtrAxisValue120(void*, wl_proxy*, uint32_t, int32_t) {}
+void onPtrAxisRelDir(void*, wl_proxy*, uint32_t, uint32_t) {}
+const GenericFn kPointerListener[] = {
+    reinterpret_cast<GenericFn>(onPtrEnter),         // enter = 0
+    reinterpret_cast<GenericFn>(onPtrLeave),         // leave = 1
+    reinterpret_cast<GenericFn>(onPtrMotion),        // motion = 2
+    reinterpret_cast<GenericFn>(onPtrButton),        // button = 3
+    reinterpret_cast<GenericFn>(onPtrAxis),          // axis = 4
+    reinterpret_cast<GenericFn>(onPtrFrame),         // frame = 5
+    reinterpret_cast<GenericFn>(onPtrAxisSource),    // axis_source = 6
+    reinterpret_cast<GenericFn>(onPtrAxisStop),      // axis_stop = 7
+    reinterpret_cast<GenericFn>(onPtrAxisDiscrete),  // axis_discrete = 8
+    reinterpret_cast<GenericFn>(onPtrAxisValue120),  // axis_value120 = 9
+    reinterpret_cast<GenericFn>(onPtrAxisRelDir)};   // axis_relative_direction = 10
+
+// wl_seat.capabilities: bind the keyboard and pointer once the parent announces
+// them (POINTER = 1, KEYBOARD = 2 in the wl_seat capability bitmask).
+void onSeatCapabilities(void* data, wl_proxy* seat, uint32_t caps) {
+  auto* c = static_cast<WstGLCtxImpl*>(data);
+  const uint32_t sv = wl_proxy_get_version(seat);
+  WGL_LOG(1, "seat: capabilities 0x%x (keyboard=%d pointer=%d)", caps,
+          (caps & 2u) ? 1 : 0, (caps & 1u) ? 1 : 0);
+  if ((caps & 2u) && !c->seatKeyboard) {
+    c->seatKeyboard = wl_proxy_marshal_flags(
+        seat, wl_seat_traits::Op::GetKeyboard, &wl_keyboard_traits::wl_iface(),
+        sv, 0, nullptr);
+    if (c->seatKeyboard)
+      wl_proxy_add_listener(c->seatKeyboard,
+                            (void (**)(void))kKeyboardListener, c);
+  }
+  if ((caps & 1u) && !c->seatPointer) {
+    c->seatPointer = wl_proxy_marshal_flags(
+        seat, wl_seat_traits::Op::GetPointer, &wl_pointer_traits::wl_iface(), sv,
+        0, nullptr);
+    if (c->seatPointer)
+      wl_proxy_add_listener(c->seatPointer,
+                            (void (**)(void))kPointerListener, c);
+  }
+}
+void onSeatName(void*, wl_proxy*, const char*) {}
+const GenericFn kSeatListener[] = {
+    reinterpret_cast<GenericFn>(onSeatCapabilities),  // capabilities = 0
+    reinterpret_cast<GenericFn>(onSeatName)};         // name = 1
+
 // Build the FormatTable: for every format the local EGL can import, intersect
 // its EGL modifiers with the parent's accepted modifiers, ordering scanout-
 // eligible modifiers first. Requires an initialized EGLDisplay, so it runs on
@@ -1289,9 +1423,15 @@ void onGlobal(WstGLCtxImpl* c,
       wl_proxy_add_listener(c->xdgWmBase.proxy,
                             (void (**)(void))kWmBaseListener, c);
   }
-  else if (iface == wl_seat_traits::interface_name)
+  else if (iface == wl_seat_traits::interface_name) {
     c->seat = bindGlobal<wl_seat_traits>(reg, name, version,
                                          WL_SEAT_INTERFACE_VERSION);
+    // Listen from the moment we bind: the parent sends capabilities immediately,
+    // so a listener attached later (after the enumeration roundtrips) would miss
+    // it and never create the keyboard/pointer.
+    if (c->seat.proxy)
+      wl_proxy_add_listener(c->seat.proxy, (void (**)(void))kSeatListener, c);
+  }
   else if (iface == zwp_linux_dmabuf_v1_traits::interface_name)
     c->dmabuf = bindGlobal<zwp_linux_dmabuf_v1_traits>(reg, name, version,
                                                        ZWP_LINUX_DMABUF_V1_INTERFACE_VERSION);
@@ -1526,6 +1666,14 @@ void WstGLTerm(WstGLCtx* ctx) {
   if (c->dmabufFeedback) {
     wl_proxy_destroy(c->dmabufFeedback);
     c->dmabufFeedback = nullptr;
+  }
+  if (c->seatKeyboard) {
+    wl_proxy_destroy(c->seatKeyboard);
+    c->seatKeyboard = nullptr;
+  }
+  if (c->seatPointer) {
+    wl_proxy_destroy(c->seatPointer);
+    c->seatPointer = nullptr;
   }
   destroyProxy(c->compositor);
   destroyProxy(c->xdgWmBase);
@@ -2026,6 +2174,20 @@ void WstGLHideVideoSurface(WstGLCtx* ctx) {
                          vv, 0);
   wl_display_flush(c->display.Get());
   w->videoState = NativeWindow::VideoState::Draining;
+}
+
+int WstGLDrainInput(WstGLCtx* ctx, WstGLInputEvent* events, int maxEvents) {
+  WstGLCtxImpl* c = resolveCtx(ctx);
+  if (!c || !events || maxEvents <= 0)
+    return 0;
+  std::lock_guard<std::mutex> lk(c->inputMutex);
+  const int n = static_cast<int>(c->inputQueue.size()) < maxEvents
+                    ? static_cast<int>(c->inputQueue.size())
+                    : maxEvents;
+  for (int i = 0; i < n; ++i)
+    events[i] = c->inputQueue[i];
+  c->inputQueue.erase(c->inputQueue.begin(), c->inputQueue.begin() + n);
+  return n;
 }
 
 bool WstGLGetPendingResize(WstGLCtx* ctx, int* width, int* height) {

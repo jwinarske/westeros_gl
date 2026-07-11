@@ -11,6 +11,10 @@
 // provider redirects the renderer's EGL onto the parent connection and maps the
 // composite output as a toplevel.
 //
+// The main loop also drains parent-seat input the provider mirrored (keyboard +
+// pointer) and injects it into the compositor -- on this thread, so the
+// WstCompositor* calls never race the provider's dispatch thread.
+//
 // Config (env):
 //   WSTGL_RENDERER_MODULE   renderer .so (default libwesteros_render_gl.so.0.0.0)
 //   WSTGL_DISPLAY_NAME      nested compositor socket (default westeros-0)
@@ -34,6 +38,10 @@
 namespace {
 
 std::atomic<bool> g_running{false};
+
+// Log each injected input event when WSTGL_INPUT_DEBUG is set (motion excluded --
+// too frequent; the provider logs motion at WESTEROS_GL_DEBUG=3).
+bool g_inputDebug = false;
 
 void onSignal(int /*sig*/) { g_running.store(false); }
 
@@ -68,6 +76,7 @@ int main(int /*argc*/, char** /*argv*/) {
   const int width = envInt("WSTGL_OUTPUT_WIDTH", 1280);
   const int height = envInt("WSTGL_OUTPUT_HEIGHT", 720);
   const int frameRate = envInt("WSTGL_FRAMERATE", 0);
+  g_inputDebug = getenv("WSTGL_INPUT_DEBUG") != nullptr;
 
   WstCompositor* wctx = WstCompositorCreate();
   if (!wctx) {
@@ -122,13 +131,57 @@ int main(int /*argc*/, char** /*argv*/) {
   // Also honor parent-driven resizes (WSTGL_RESIZABLE): push the new size
   // through WstCompositorResolutionChange from this thread (not the provider's
   // dispatch thread, which would deadlock against the reconfigure).
-  const timespec tick{0, 20 * 1000 * 1000};  // 20 ms
+  const timespec tick{0, 8 * 1000 * 1000};  // 8 ms (input polling latency)
   while (g_running.load()) {
     int rw = 0, rh = 0;
     if (WstGLGetPendingResize(nullptr, &rw, &rh)) {
       WstCompositorResolutionChangeBegin(wctx);
       WstCompositorResolutionChangeEnd(wctx, rw, rh);
       std::fprintf(stderr, "westeros-desktop: resized to %dx%d\n", rw, rh);
+    }
+
+    // Inject parent-seat input the provider mirrored onto its dispatch thread.
+    // Doing it here (not from that thread) keeps WstCompositor* calls on one
+    // thread, avoiding a reconfigure/injection clash. The queued values already
+    // use the Westeros enums, so they forward verbatim.
+    WstGLInputEvent iev[32];
+    const int nin = WstGLDrainInput(nullptr, iev, 32);
+    for (int i = 0; i < nin; ++i) {
+      switch (iev[i].type) {
+        case WSTGL_INPUT_KEY:
+          if (g_inputDebug)
+            std::fprintf(stderr, "inject: key %d %s (mods 0x%x)\n", iev[i].a,
+                         iev[i].b ? "down" : "up", iev[i].c);
+          WstCompositorKeyEvent(wctx, iev[i].a,
+                                static_cast<unsigned int>(iev[i].b),
+                                static_cast<unsigned int>(iev[i].c));
+          break;
+        case WSTGL_INPUT_POINTER_ENTER:
+          if (g_inputDebug)
+            std::fprintf(stderr, "inject: pointer enter %d,%d\n", iev[i].a,
+                         iev[i].b);
+          WstCompositorPointerEnter(wctx);
+          WstCompositorPointerMoveEvent(wctx, iev[i].a, iev[i].b);
+          break;
+        case WSTGL_INPUT_POINTER_LEAVE:
+          if (g_inputDebug)
+            std::fprintf(stderr, "inject: pointer leave\n");
+          WstCompositorPointerLeave(wctx);
+          break;
+        case WSTGL_INPUT_POINTER_MOTION:
+          WstCompositorPointerMoveEvent(wctx, iev[i].a, iev[i].b);
+          break;
+        case WSTGL_INPUT_POINTER_BUTTON:
+          if (g_inputDebug)
+            std::fprintf(stderr, "inject: button %d %s\n", iev[i].a,
+                         iev[i].b ? "down" : "up");
+          WstCompositorPointerButtonEvent(wctx,
+                                          static_cast<unsigned int>(iev[i].a),
+                                          static_cast<unsigned int>(iev[i].b));
+          break;
+        default:
+          break;
+      }
     }
     nanosleep(&tick, nullptr);
   }

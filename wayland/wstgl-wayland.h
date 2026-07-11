@@ -118,6 +118,36 @@ bool WstGLSetVideoSurface(WstGLCtx* ctx, void* key, int x, int y, int width,
 // composite again. Takes effect on the toplevel's next commit.
 void WstGLHideVideoSurface(WstGLCtx* ctx);
 
+// --- Input forwarding ------------------------------------------------------
+// The provider mirrors the parent wl_seat (keyboard + pointer) and queues the
+// events; the runner drains them on its own thread and injects them into the
+// compositor (WstCompositorKeyEvent / WstCompositorPointer*). Draining rather
+// than a callback keeps injection off the provider's dispatch thread, where a
+// WstCompositor* call could deadlock a concurrent reconfigure.
+typedef enum {
+  WSTGL_INPUT_KEY = 1,         // a = keyCode (evdev), b = keyState, c = modifiers
+  WSTGL_INPUT_POINTER_ENTER,   // a, b = x, y (output pixels)
+  WSTGL_INPUT_POINTER_LEAVE,
+  WSTGL_INPUT_POINTER_MOTION,  // a, b = x, y
+  WSTGL_INPUT_POINTER_BUTTON   // a = button (evdev), b = buttonState
+} WstGLInputType;
+
+// One queued input event. Field meanings depend on `type` (see above). The
+// keyState, buttonState, and modifiers values already use the Westeros enums
+// (WstKeyboard_keyState, WstPointer_buttonState, WstKeyboard_modifiers), so the
+// runner forwards them to WstCompositor{Key,Pointer*}Event verbatim.
+typedef struct {
+  int type;  // WstGLInputType
+  int a;
+  int b;
+  int c;
+} WstGLInputEvent;
+
+// Drain up to maxEvents queued parent-seat input events (oldest first) into
+// events[], and return the count. Poll it from the runner's main loop alongside
+// WstGLGetPendingResize.
+int WstGLDrainInput(WstGLCtx* ctx, WstGLInputEvent* events, int maxEvents);
+
 // --- Resize ----------------------------------------------------------------
 // When the toplevel is resizable (WSTGL_RESIZABLE=1) the parent may request a
 // new size via xdg_toplevel.configure. If one is pending, fills *width/*height
