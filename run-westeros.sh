@@ -9,10 +9,27 @@
 #
 # The window size MUST match the panel's mode (card1/DP-1 here reports
 # 1280x1440); a smaller scanout makes drmModeSetCrtc fail with ENOSPC.
+#
+# Env overrides: WESTEROS_ROOT (westeros checkout), DRMCXX_ROOT (drm-cxx
+# build src dir); both default to siblings of this repo.
 set -u
-GL=/mnt/raid10/workspace-automation/app/westeros_gl
-WST=/mnt/raid10/workspace-automation/app/westeros-2.1.1
-DRMCXX=/mnt/raid10/workspace-automation/app/drm-cxx/builddir/src
+
+# Resolve this script's real directory (following symlinks) -> repo root, so no
+# absolute paths are baked in.
+src="${BASH_SOURCE[0]}"
+while [ -h "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd)"
+  src="$(readlink "$src")"
+  case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+done
+GL="$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd)"
+
+WST="${WESTEROS_ROOT:-$GL/../westeros-2.1.1}"
+[ -d "$WST" ] || { echo "westeros checkout not found: $WST (set WESTEROS_ROOT)" >&2; exit 1; }
+WST="$(cd "$WST" && pwd)"
+DRMCXX="${DRMCXX_ROOT:-$GL/../drm-cxx/builddir/src}"
+[ -d "$DRMCXX" ] && DRMCXX="$(cd "$DRMCXX" && pwd)"
+
 CARD="${1:-/dev/dri/card1}"
 SIZE="${2:-1280x1440}"
 LOG="$GL/westeros.log"

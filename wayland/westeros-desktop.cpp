@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 The westeros-gl Contributors
+//
+// westeros-desktop -- runs an unpatched Westeros compositor as a Wayland client
+// (an xdg_toplevel) inside the host session.
+//
+// It creates a WstCompositor, loads the stock GL renderer module, and starts
+// it. The renderer draws through the Wayland WstGL provider (libwesteros_gl.so):
+// render-gl's WstGL* and eglGetDisplay symbols must resolve to that provider, so
+// the provider is linked into this runner (and can also be LD_PRELOAD'ed). The
+// provider redirects the renderer's EGL onto the parent connection and maps the
+// composite output as a toplevel.
+//
+// Config (env):
+//   WSTGL_RENDERER_MODULE   renderer .so (default libwesteros_render_gl.so.0.0.0)
+//   WSTGL_DISPLAY_NAME      nested compositor socket (default westeros-0)
+//   WSTGL_OUTPUT_WIDTH      nested output width  (default 1280)
+//   WSTGL_OUTPUT_HEIGHT     nested output height (default 720)
+//   WSTGL_FRAMERATE         nested frame rate    (optional)
+//   WSTGL_TITLE             toplevel title       (consumed by the provider)
+//
+// Exit codes: 0 clean shutdown; 70 compositor create/config/start
+// failure.
+#include "wstgl-wayland.h"  // WstGLSetShutdownCallback (pulls in westeros-gl.h)
+
+#include "westeros-compositor.h"
+
+#include <atomic>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+
+namespace {
+
+std::atomic<bool> g_running{false};
+
+void onSignal(int /*sig*/) { g_running.store(false); }
+
+// Westeros stopped on its own (fatal renderer/display error, etc.).
+void onTerminated(WstCompositor* /*wctx*/, void* /*user*/) {
+  g_running.store(false);
+}
+
+// The parent closed our toplevel (xdg_toplevel.close). Runs on the provider's
+// dispatch thread; just leave the run loop -- teardown happens on main.
+void onParentClose(void* /*user*/) { g_running.store(false); }
+
+int envInt(const char* name, int dflt) {
+  const char* v = getenv(name);
+  if (!v || !v[0])
+    return dflt;
+  const int n = atoi(v);
+  return n > 0 ? n : dflt;
+}
+
+const char* envStr(const char* name, const char* dflt) {
+  const char* v = getenv(name);
+  return (v && v[0]) ? v : dflt;
+}
+
+}  // namespace
+
+int main(int /*argc*/, char** /*argv*/) {
+  const char* rendererModule =
+      envStr("WSTGL_RENDERER_MODULE", "libwesteros_render_gl.so.0.0.0");
+  const char* displayName = envStr("WSTGL_DISPLAY_NAME", "westeros-0");
+  const int width = envInt("WSTGL_OUTPUT_WIDTH", 1280);
+  const int height = envInt("WSTGL_OUTPUT_HEIGHT", 720);
+  const int frameRate = envInt("WSTGL_FRAMERATE", 0);
+
+  WstCompositor* wctx = WstCompositorCreate();
+  if (!wctx) {
+    std::fprintf(stderr, "westeros-desktop: WstCompositorCreate failed\n");
+    return 70;
+  }
+
+  bool ok = WstCompositorSetTerminatedCallback(wctx, onTerminated, nullptr) &&
+            WstCompositorSetRendererModule(wctx, rendererModule) &&
+            WstCompositorSetOutputSize(wctx, width, height) &&
+            WstCompositorSetDisplayName(wctx, displayName);
+  if (ok && frameRate > 0)
+    ok = WstCompositorSetFrameRate(wctx, static_cast<unsigned int>(frameRate));
+  if (!ok) {
+    std::fprintf(stderr, "westeros-desktop: configuration failed: %s\n",
+                 WstCompositorGetLastErrorDetail(wctx));
+    WstCompositorDestroy(wctx);
+    return 70;
+  }
+
+  // Route xdg_toplevel.close into the run loop before the renderer starts (the
+  // callback is process-scoped, so it survives the context the renderer creates).
+  WstGLSetShutdownCallback(nullptr, onParentClose, nullptr);
+
+  struct sigaction sa {};
+  sa.sa_handler = onSignal;
+  sigaction(SIGINT, &sa, nullptr);
+  sigaction(SIGTERM, &sa, nullptr);
+
+  g_running.store(true);
+  if (!WstCompositorStart(wctx)) {
+    std::fprintf(stderr, "westeros-desktop: WstCompositorStart failed: %s\n",
+                 WstCompositorGetLastErrorDetail(wctx));
+    WstCompositorDestroy(wctx);
+    return 70;
+  }
+
+  // Apply the requested output size. render-gl creates its GL window at a
+  // built-in default; this pushes the mode through so the composite output (and
+  // our toplevel) match the requested size. Full configure-driven resize is a
+  // later concern; this is the one-time initial mode set the sample runner does.
+  WstCompositorResolutionChangeBegin(wctx);
+  WstCompositorResolutionChangeEnd(wctx, width, height);
+
+  std::fprintf(
+      stderr,
+      "westeros-desktop: nested compositor '%s' up (%dx%d, renderer %s)\n",
+      displayName, width, height, rendererModule);
+
+  // The compositor drives its own render thread; idle here until a signal, a
+  // parent close, the parent connection dropping, or the terminated callback.
+  // Also honor parent-driven resizes (WSTGL_RESIZABLE): push the new size
+  // through WstCompositorResolutionChange from this thread (not the provider's
+  // dispatch thread, which would deadlock against the reconfigure).
+  const timespec tick{0, 20 * 1000 * 1000};  // 20 ms
+  while (g_running.load()) {
+    int rw = 0, rh = 0;
+    if (WstGLGetPendingResize(nullptr, &rw, &rh)) {
+      WstCompositorResolutionChangeBegin(wctx);
+      WstCompositorResolutionChangeEnd(wctx, rw, rh);
+      std::fprintf(stderr, "westeros-desktop: resized to %dx%d\n", rw, rh);
+    }
+    nanosleep(&tick, nullptr);
+  }
+
+  // Read the shutdown reason before tearing down (it is process-scoped and
+  // survives, but read it here for clarity) and map to the supervisor contract.
+  const WstGLShutdownReason reason = WstGLGetShutdownReason(nullptr);
+
+  WstCompositorStop(wctx);
+  WstCompositorDestroy(wctx);
+
+  int code = 0;
+  const char* why = "signal";
+  switch (reason) {
+    case WSTGL_SHUTDOWN_PARENT_EOF:      code = 69; why = "parent connection lost"; break;
+    case WSTGL_SHUTDOWN_PROTOCOL_ERROR:  code = 75; why = "parent protocol error"; break;
+    case WSTGL_SHUTDOWN_XDG_CLOSE:       code = 0;  why = "parent closed the toplevel"; break;
+    default:                             code = 0;  why = "signal"; break;
+  }
+  std::fprintf(stderr, "westeros-desktop: exit %d (%s)\n", code, why);
+  return code;
+}

@@ -814,7 +814,7 @@ void WstGLDestroyNativeWindow(WstGLCtx* ctx, void* nativeWindow) {
 }
 
 // -- Video/simplebuffer pixmap path: stubbed (graphics-only scaffold). ------
-//    Phase 2: import the SoC device buffer as a dma-buf and bind it to a
+//    Step 2: import the SoC device buffer as a dma-buf and bind it to a
 //    drm-cxx hardware plane (drm::planes::Allocator / LayerScene) for the
 //    wl_vpc video path, returning an EGLImage source here for the GFX path.
 bool WstGLGetNativePixmap(WstGLCtx*, void*, void**) {

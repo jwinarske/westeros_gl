@@ -1,5 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
+option('provider',
+  type        : 'combo',
+  choices     : ['drm', 'wayland'],
+  value       : 'drm',
+  description  : 'WstGL provider implementation: drm = DRM master/GBM/KMS scanout; wayland = pure-Wayland nested (xdg_toplevel, dmabuf passthrough)')
+
 option('drm_cxx_root',
   type        : 'string',
   value       : '/mnt/raid10/workspace-automation/app/drm-cxx/builddir',
-  description  : 'Path to a drm-cxx build dir (contains the drm-cxx/ header symlink and src/libdrm-cxx.so)')
+  description  : 'DRM backend only: path to a drm-cxx build dir (contains the drm-cxx/ header symlink and src/libdrm-cxx.so)')
+
+option('wcs_root',
+  type        : 'string',
+  value       : '/mnt/raid10/workspace-automation/app/wayland-cxx-scanner',
+  description  : 'Wayland backend only: path to a wayland-cxx-scanner checkout providing the wayland-cxx-scanner tool (under build/src/) and the header-only wl/ framework (under include/)')
+
+option('westeros_root',
+  type        : 'string',
+  value       : '/mnt/raid10/workspace-automation/app/westeros-2.1.1',
+  description  : 'Wayland backend only: path to a Westeros checkout providing westeros-compositor.h and a built libwesteros_compositor (under .libs/). When unset or not found, westeros-desktop builds as a placeholder')

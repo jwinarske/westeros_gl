@@ -1,7 +1,14 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # westeros-gl
 
-A standalone **DRM/KMS graphics backend for the [Westeros](https://github.com/rdkcentral/westeros) Wayland compositor**, implemented on top of [drm-cxx](../drm-cxx). It is the `libwesteros_gl.so` that lets Westeros act as **DRM master** on `/dev/dri/cardN` and put pixels on a real display.
+A standalone **graphics backend for the [Westeros](https://github.com/rdkcentral/westeros) Wayland compositor** — the `libwesteros_gl.so` that Westeros's GL renderer draws through. Two interchangeable providers share one `westeros-gl.h` ABI and soname, selected at build time with `-Dprovider`:
+
+| `-Dprovider` | Backend | Doc |
+|---|---|---|
+| `drm` *(default)* | Westeros as **DRM master** on `/dev/dri/cardN` (libdrm/GBM/EGL via [drm-cxx](../drm-cxx)) | this file |
+| `wayland` | Westeros **nested as an `xdg_toplevel`** inside a desktop session, with zero-copy dmabuf passthrough | [`WAYLAND.md`](WAYLAND.md) |
+
+The rest of this file documents the **DRM** backend.
 
 ---
 
@@ -113,7 +120,7 @@ Build Westeros against this header with the KMS path enabled, then launch on a f
 
 ```bash
 # In the westeros tree, configure against this project:
-GL=/mnt/raid10/workspace-automation/app/westeros_gl
+GL=/path/to/westeros_gl
 ./configure --enable-embedded --enable-rendergl --enable-app --enable-ldbprotocol \
             CPPFLAGS="-I$GL <existing includes>" \
             LDFLAGS="-L$GL/build <existing libdirs>"
@@ -132,6 +139,75 @@ export LD_LIBRARY_PATH=$PWD/.libs:$GL/build:$PWD/external/install/lib:$LD_LIBRAR
 
 ---
 
+## Helper scripts
+
+The repo ships wrapper scripts for the common flows. They are **path-agnostic**:
+each resolves its own location (following symlinks) to find this repo, and takes
+the other checkouts from environment variables that default to siblings of this
+repo. Nothing is hard-coded, so they run wherever the tree is cloned — from any
+directory, or via a symlink on your `$PATH`.
+
+Common overrides (all optional):
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `WESTEROS_ROOT` | Westeros checkout (its `.libs/` holds the binary + libs) | `../westeros-2.1.1` |
+| `DRMCXX_ROOT` | drm-cxx build `src/` dir (for `LD_LIBRARY_PATH`) | `../drm-cxx/builddir/src` |
+| `WCS_ROOT` | wayland-cxx-scanner checkout (default client) | `../wayland-cxx-scanner` |
+| `WSTGL_BUILD` | this repo's meson build dir | `./build` |
+| `WESTEROS_DISPLAY` | compositor socket name | `westeros-0` |
+
+### DRM/KMS backend (`-Dprovider=drm`, the default)
+
+Run these **from a free VT** (e.g. Ctrl-Alt-F3, then log in) where no other
+compositor holds the card.
+
+```bash
+# 1) Backend-only smoke test: green->red sweep on the panel (240 frames on card1).
+./validate-drm.sh                        # or: ./validate-drm.sh /dev/dri/card0 600
+
+# 2) Westeros as DRM master (Ctrl-C stops it; output tee'd to westeros.log).
+./run-westeros.sh                        # card1, 1280x1440
+./run-westeros.sh /dev/dri/card0 1920x1080
+
+# 3) Westeros + an EGL client in the foreground (Ctrl-C stops both).
+./run-client-on-westeros.sh              # defaults to wayland-cxx-scanner's simple_shell_egl
+./run-client-on-westeros.sh /path/to/client [client args...]
+```
+
+Point at checkouts that are not siblings via the env vars, e.g.:
+
+```bash
+WESTEROS_ROOT=~/src/westeros DRMCXX_ROOT=~/src/drm-cxx/build/src ./run-westeros.sh
+```
+
+### Wayland nested backend (`-Dprovider=wayland`)
+
+Runs an unpatched Westeros as an `xdg_toplevel` inside your desktop session — no
+VT needed. See [`WAYLAND.md`](WAYLAND.md) for the backend itself. Build it first
+with `meson setup build -Dprovider=wayland && meson compile -C build`.
+
+```bash
+# 1) Start nested Westeros (a window appears on your host compositor; Ctrl-C stops).
+#    WAYLAND_DISPLAY must point at your host session; the nested socket is westeros-0.
+./run-westeros-desktop.sh                # 1280x720
+./run-westeros-desktop.sh 960 540
+
+# 2) In another terminal, run any Wayland client against the nested compositor.
+#    The argument is resolved like a shell would: a path is used as-is; a bare
+#    name is looked up on $PATH. No source-tree layout is assumed.
+./run-westeros-client.sh ./build/examples/simple-shell-egl/simple_shell_egl
+./run-westeros-client.sh /abs/path/to/client --client-arg
+./run-westeros-client.sh weston-terminal
+```
+
+`run-westeros-client.sh` waits up to `WESTEROS_WAIT` seconds (default 5) for the
+compositor socket, then execs the client with `WAYLAND_DISPLAY=$WESTEROS_DISPLAY`
+and a cleared `LD_PRELOAD` (a client is an ordinary Wayland client — only the
+compositor process preloads the backend).
+
+---
+
 ## Files
 
 | File | Purpose |
@@ -140,6 +216,11 @@ export LD_LIBRARY_PATH=$PWD/.libs:$GL/build:$PWD/external/install/lib:$LD_LIBRAR
 | `westeros-gl-drm.cpp` | Backend implementation + EGL interposers |
 | `wstgl-selftest.cpp` | Standalone KMS smoke test |
 | `meson.build` / `meson.options` | Build (`libwesteros_gl.so` + self-test) |
+| `validate-drm.sh` | Backend-only KMS smoke test on a card |
+| `run-westeros.sh` | Westeros as DRM master |
+| `run-client-on-westeros.sh` | Westeros (DRM master) + an EGL client |
+| `run-westeros-desktop.sh` | Westeros nested as a Wayland client (`-Dprovider=wayland`) |
+| `run-westeros-client.sh` | Run any Wayland client against a nested Westeros |
 | `.clang-format` / `.clang-tidy` | Style + static analysis (Chromium base) |
 | `LICENSE` | Apache License 2.0 (matches Westeros) |
 

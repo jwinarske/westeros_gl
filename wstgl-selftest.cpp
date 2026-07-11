@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
   const bool forever = frames <= 0;
   signal(SIGINT, onSigint);
 
-  // --- Phase 1: backend init ------------------------------------------------
+  // --- Step 1: backend init -------------------------------------------------
   WstGLCtx* ctx = WstGLInit();
   if (!ctx) {
     fprintf(stderr,
@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
   }
   printf("OK: WstGLInit\n");
 
-  // --- Phase 2: native (scanout) window ------------------------------------
+  // --- Step 2: native (scanout) window -------------------------------------
   // 0x0 -> backend uses the full mode size.
   void* nw = WstGLCreateNativeWindow(ctx, 0, 0, 0, 0);
   if (!nw) {
@@ -81,7 +81,7 @@ int main(int argc, char** argv) {
   }
   printf("OK: WstGLCreateNativeWindow -> %p\n", nw);
 
-  // --- Phase 3: EGL/GLES on the gbm display --------------------------------
+  // --- Step 3: EGL/GLES on the gbm display ---------------------------------
   EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);  // interposed -> gbm
   CHECK(dpy != EGL_NO_DISPLAY, "eglGetDisplay");
   EGLint major = 0, minor = 0;
@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
   printf("OK: EGL context current; presenting %s (modeset on first swap)\n",
          forever ? "until Ctrl-C" : "a fixed number of frames");
 
-  // --- Phase 4: clear + swap (drives modeset, then page flips) -------------
+  // --- Step 4: clear + swap (drives modeset, then page flips) --------------
   int i = 0;
   for (; (forever || i < frames) && g_run; ++i) {
     float t;
