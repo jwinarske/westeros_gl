@@ -870,8 +870,10 @@ void onKbKey(void* data, wl_proxy*, uint32_t, uint32_t, uint32_t key,
   auto* c = static_cast<WstGLCtxImpl*>(data);
   const bool pressed = state != 0;  // WL_KEYBOARD_KEY_STATE_PRESSED == 1
   c->seatModifiers.key(key, pressed);
+  const uint32_t mods = c->seatModifiers.mask();
+  WGL_LOG(2, "seat: key %u %s (mods 0x%x)", key, pressed ? "down" : "up", mods);
   enqueueInput(c, WSTGL_INPUT_KEY, static_cast<int>(key), pressed ? 1 : 0,
-               static_cast<int>(c->seatModifiers.mask()));
+               static_cast<int>(mods));
 }
 void onKbModifiers(void*, wl_proxy*, uint32_t, uint32_t, uint32_t, uint32_t,
                    uint32_t) {}
@@ -890,21 +892,28 @@ const GenericFn kKeyboardListener[] = {
 // (documented limitation), as are frame and the axis-detail events.
 void onPtrEnter(void* data, wl_proxy*, uint32_t, wl_proxy*, wl_fixed_t sx,
                 wl_fixed_t sy) {
-  enqueueInput(static_cast<WstGLCtxImpl*>(data), WSTGL_INPUT_POINTER_ENTER,
-               wl_fixed_to_int(sx), wl_fixed_to_int(sy), 0);
+  const int x = wl_fixed_to_int(sx), y = wl_fixed_to_int(sy);
+  WGL_LOG(2, "seat: pointer enter %d,%d", x, y);
+  enqueueInput(static_cast<WstGLCtxImpl*>(data), WSTGL_INPUT_POINTER_ENTER, x, y,
+               0);
 }
 void onPtrLeave(void* data, wl_proxy*, uint32_t, wl_proxy*) {
+  WGL_LOG(2, "seat: pointer leave");
   enqueueInput(static_cast<WstGLCtxImpl*>(data), WSTGL_INPUT_POINTER_LEAVE, 0, 0,
                0);
 }
 void onPtrMotion(void* data, wl_proxy*, uint32_t, wl_fixed_t sx, wl_fixed_t sy) {
-  enqueueInput(static_cast<WstGLCtxImpl*>(data), WSTGL_INPUT_POINTER_MOTION,
-               wl_fixed_to_int(sx), wl_fixed_to_int(sy), 0);
+  const int x = wl_fixed_to_int(sx), y = wl_fixed_to_int(sy);
+  WGL_LOG(3, "seat: motion %d,%d", x, y);  // trace level: high frequency
+  enqueueInput(static_cast<WstGLCtxImpl*>(data), WSTGL_INPUT_POINTER_MOTION, x, y,
+               0);
 }
 void onPtrButton(void* data, wl_proxy*, uint32_t, uint32_t, uint32_t button,
                  uint32_t state) {
+  const bool pressed = state != 0;
+  WGL_LOG(2, "seat: button %u %s", button, pressed ? "down" : "up");
   enqueueInput(static_cast<WstGLCtxImpl*>(data), WSTGL_INPUT_POINTER_BUTTON,
-               static_cast<int>(button), state != 0 ? 1 : 0, 0);
+               static_cast<int>(button), pressed ? 1 : 0, 0);
 }
 void onPtrAxis(void*, wl_proxy*, uint32_t, uint32_t, wl_fixed_t) {}
 void onPtrFrame(void*, wl_proxy*) {}
@@ -931,6 +940,8 @@ const GenericFn kPointerListener[] = {
 void onSeatCapabilities(void* data, wl_proxy* seat, uint32_t caps) {
   auto* c = static_cast<WstGLCtxImpl*>(data);
   const uint32_t sv = wl_proxy_get_version(seat);
+  WGL_LOG(1, "seat: capabilities 0x%x (keyboard=%d pointer=%d)", caps,
+          (caps & 2u) ? 1 : 0, (caps & 1u) ? 1 : 0);
   if ((caps & 2u) && !c->seatKeyboard) {
     c->seatKeyboard = wl_proxy_marshal_flags(
         seat, wl_seat_traits::Op::GetKeyboard, &wl_keyboard_traits::wl_iface(),
@@ -952,13 +963,6 @@ void onSeatName(void*, wl_proxy*, const char*) {}
 const GenericFn kSeatListener[] = {
     reinterpret_cast<GenericFn>(onSeatCapabilities),  // capabilities = 0
     reinterpret_cast<GenericFn>(onSeatName)};         // name = 1
-
-// Listen for the parent seat's capabilities so keyboard/pointer get bound. No-op
-// when the parent offers no seat -- input forwarding is simply inactive.
-void setupSeat(WstGLCtxImpl* c) {
-  if (c->seat.proxy)
-    wl_proxy_add_listener(c->seat.proxy, (void (**)(void))kSeatListener, c);
-}
 
 // Build the FormatTable: for every format the local EGL can import, intersect
 // its EGL modifiers with the parent's accepted modifiers, ordering scanout-
@@ -1419,9 +1423,15 @@ void onGlobal(WstGLCtxImpl* c,
       wl_proxy_add_listener(c->xdgWmBase.proxy,
                             (void (**)(void))kWmBaseListener, c);
   }
-  else if (iface == wl_seat_traits::interface_name)
+  else if (iface == wl_seat_traits::interface_name) {
     c->seat = bindGlobal<wl_seat_traits>(reg, name, version,
                                          WL_SEAT_INTERFACE_VERSION);
+    // Listen from the moment we bind: the parent sends capabilities immediately,
+    // so a listener attached later (after the enumeration roundtrips) would miss
+    // it and never create the keyboard/pointer.
+    if (c->seat.proxy)
+      wl_proxy_add_listener(c->seat.proxy, (void (**)(void))kSeatListener, c);
+  }
   else if (iface == zwp_linux_dmabuf_v1_traits::interface_name)
     c->dmabuf = bindGlobal<zwp_linux_dmabuf_v1_traits>(reg, name, version,
                                                        ZWP_LINUX_DMABUF_V1_INTERFACE_VERSION);
@@ -1504,10 +1514,8 @@ bool setupRegistry(WstGLCtxImpl* c) {
   // Seed dmabuf negotiation from the parent's default feedback while still
   // single-threaded, so the FormatTable's parent half is ready before clients.
   setupDmabufFeedback(c);
-  // Mirror the parent seat's keyboard/pointer for input forwarding.
-  setupSeat(c);
-  if (c->dmabufFeedback || c->seat.proxy)
-    wl_display_roundtrip_queue(dpy, c->queue);  // drain feedback + seat caps
+  if (c->dmabufFeedback)
+    wl_display_roundtrip_queue(dpy, c->queue);  // drain format table + tranches
   return true;
 }
 

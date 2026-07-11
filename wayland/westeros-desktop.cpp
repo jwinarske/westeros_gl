@@ -39,6 +39,10 @@ namespace {
 
 std::atomic<bool> g_running{false};
 
+// Log each injected input event when WSTGL_INPUT_DEBUG is set (motion excluded --
+// too frequent; the provider logs motion at WESTEROS_GL_DEBUG=3).
+bool g_inputDebug = false;
+
 void onSignal(int /*sig*/) { g_running.store(false); }
 
 // Westeros stopped on its own (fatal renderer/display error, etc.).
@@ -72,6 +76,7 @@ int main(int /*argc*/, char** /*argv*/) {
   const int width = envInt("WSTGL_OUTPUT_WIDTH", 1280);
   const int height = envInt("WSTGL_OUTPUT_HEIGHT", 720);
   const int frameRate = envInt("WSTGL_FRAMERATE", 0);
+  g_inputDebug = getenv("WSTGL_INPUT_DEBUG") != nullptr;
 
   WstCompositor* wctx = WstCompositorCreate();
   if (!wctx) {
@@ -144,21 +149,32 @@ int main(int /*argc*/, char** /*argv*/) {
     for (int i = 0; i < nin; ++i) {
       switch (iev[i].type) {
         case WSTGL_INPUT_KEY:
+          if (g_inputDebug)
+            std::fprintf(stderr, "inject: key %d %s (mods 0x%x)\n", iev[i].a,
+                         iev[i].b ? "down" : "up", iev[i].c);
           WstCompositorKeyEvent(wctx, iev[i].a,
                                 static_cast<unsigned int>(iev[i].b),
                                 static_cast<unsigned int>(iev[i].c));
           break;
         case WSTGL_INPUT_POINTER_ENTER:
+          if (g_inputDebug)
+            std::fprintf(stderr, "inject: pointer enter %d,%d\n", iev[i].a,
+                         iev[i].b);
           WstCompositorPointerEnter(wctx);
           WstCompositorPointerMoveEvent(wctx, iev[i].a, iev[i].b);
           break;
         case WSTGL_INPUT_POINTER_LEAVE:
+          if (g_inputDebug)
+            std::fprintf(stderr, "inject: pointer leave\n");
           WstCompositorPointerLeave(wctx);
           break;
         case WSTGL_INPUT_POINTER_MOTION:
           WstCompositorPointerMoveEvent(wctx, iev[i].a, iev[i].b);
           break;
         case WSTGL_INPUT_POINTER_BUTTON:
+          if (g_inputDebug)
+            std::fprintf(stderr, "inject: button %d %s\n", iev[i].a,
+                         iev[i].b ? "down" : "up");
           WstCompositorPointerButtonEvent(wctx,
                                           static_cast<unsigned int>(iev[i].a),
                                           static_cast<unsigned int>(iev[i].b));
