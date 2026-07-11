@@ -25,6 +25,10 @@ test('input-modifiers', executable('t-input-modifiers',
   'test-input-modifiers.cpp',
   include_directories : test_inc, install : false))
 
+test('touch-tracker', executable('t-touch-tracker',
+  'test-touch-tracker.cpp',
+  include_directories : test_inc, install : false))
+
 # Forks a minimal mock compositor (needs the xdg_wm_base interface table from the
 # wayland-scanner private-code) and kills it to exercise the EOF path.
 test('parent-eof', executable('t-parent-eof',

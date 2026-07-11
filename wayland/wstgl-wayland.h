@@ -148,6 +148,27 @@ typedef struct {
 // WstGLGetPendingResize.
 int WstGLDrainInput(WstGLCtx* ctx, WstGLInputEvent* events, int maxEvents);
 
+// A touch point in a drained frame. `flags` is a bitmask of WSTGL_TOUCH_*; the
+// coordinates are output pixels.
+enum {
+  WSTGL_TOUCH_STARTING = 1,  // touch-down this frame
+  WSTGL_TOUCH_MOVED = 2,     // moved this frame
+  WSTGL_TOUCH_STOPPING = 4   // touch-up this frame
+};
+typedef struct {
+  int id;
+  int x;
+  int y;
+  int flags;
+} WstGLTouchPoint;
+
+// Drain the next queued touch frame into points[] (up to maxPoints) and return
+// the number of points in it, or -1 when no frame is pending. Each queued frame
+// is one wl_touch frame's delta (each point tagged starting/moved/stopping); the
+// runner turns it into a WstTouchSet and calls WstCompositorTouchEvent. Poll it
+// in a loop alongside WstGLDrainInput until it returns -1.
+int WstGLDrainTouchFrame(WstGLCtx* ctx, WstGLTouchPoint* points, int maxPoints);
+
 // --- Resize ----------------------------------------------------------------
 // When the toplevel is resizable (WSTGL_RESIZABLE=1) the parent may request a
 // new size via xdg_toplevel.configure. If one is pending, fills *width/*height
